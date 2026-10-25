@@ -1,5 +1,6 @@
-#pragma execution_character_set("utf-8")
-
+#if defined(_MSC_VER)
+    #pragma execution_character_set("utf-8")  // 仅 MSVC 需要；GCC/Clang 默认按 UTF-8 处理源码
+#endif
 #include "aces.h"
 
 #include <algorithm>

@@ -4,6 +4,10 @@
 //   g++ tests/test_aces.cpp -I. -o aces_tests -std=c++17 -O2
 //   或使用 CMake：cmake -B build && ctest --test-dir build
 
+#if defined(_MSC_VER)
+    #pragma execution_character_set("utf-8")  // 仅 MSVC 需要；GCC/Clang 默认按 UTF-8 处理源码
+#endif
+
 #include "aces.h"
 
 #include <algorithm>
@@ -13,6 +17,10 @@
 #include <random>
 #include <string>
 #include <vector>
+
+#if defined(_WIN32)
+    #include <windows.h>
+#endif
 
 namespace {
 
@@ -159,6 +167,10 @@ void test_fuzz() {
 } // namespace
 
 int main() {
+#if defined(_WIN32)
+    SetConsoleOutputCP(CP_UTF8);  // 控制台按 UTF-8 解释输出，避免中文乱码
+#endif
+
     std::cout << "ACES 测试，版本 " << aces::version() << "\n\n";
 
     test_edges();

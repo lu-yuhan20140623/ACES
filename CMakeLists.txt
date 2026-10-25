@@ -27,6 +27,11 @@ option(ACES_BUILD_EXAMPLES  "Build ACES examples"   ON)
 option(ACES_BUILD_TESTS     "Build ACES tests"      ON)
 option(ACES_BUILD_BENCHMARK "Build ACES benchmark"  ON)
 
+if(MSVC)
+    # 源码与执行字符集统一为 UTF-8，保证示例与测试中的中文正常输出
+    add_compile_options(/utf-8)
+endif()
+
 if(ACES_BUILD_EXAMPLES)
     add_executable(aces_example examples/basic.cpp)
     target_link_libraries(aces_example PRIVATE ACES::aces)

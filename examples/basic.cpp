@@ -4,12 +4,20 @@
 //   g++ examples/basic.cpp -I. -o basic -std=c++17 -O2
 //   或使用 CMake：cmake -B build && cmake --build build --target aces_example
 
+#if defined(_MSC_VER)
+    #pragma execution_character_set("utf-8")  // 仅 MSVC 需要；GCC/Clang 默认按 UTF-8 处理源码
+#endif
+
 #include "aces.h"
 
 #include <algorithm>
 #include <iostream>
 #include <string>
 #include <vector>
+
+#if defined(_WIN32)
+    #include <windows.h>
+#endif
 
 template <typename T>
 void show(const std::string& label, const std::vector<T>& v) {
@@ -19,6 +27,10 @@ void show(const std::string& label, const std::vector<T>& v) {
 }
 
 int main() {
+#if defined(_WIN32)
+    SetConsoleOutputCP(CP_UTF8);  // 控制台按 UTF-8 解释输出，避免中文乱码
+#endif
+
     // 1. 基本排序
     std::vector<int> a{5, 3, 8, 1, 9, 2, 7};
     aces::sort(a.begin(), a.end());
