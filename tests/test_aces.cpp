@@ -1,4 +1,4 @@
-// ACES 正确性测试：断言式，失败返回非 0。可直接交给 CTest。
+﻿// ACES 正确性测试：断言式，失败返回非 0。可直接交给 CTest。
 //
 // 编译：
 //   g++ tests/test_aces.cpp -I. -o aces_tests -std=c++17 -O2

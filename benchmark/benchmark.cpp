@@ -1,4 +1,4 @@
-#if defined(_MSC_VER)
+﻿#if defined(_MSC_VER)
     #pragma execution_character_set("utf-8")  // 仅 MSVC 需要；GCC/Clang 默认按 UTF-8 处理源码
 #endif
 #include "aces.h"
@@ -26,9 +26,12 @@
         __noop(val);
     }
 #else
+    // 输入约束（"r,m"）而非读写约束（"+r,m"）：后者在部分 GCC 版本上对指针类型
+    // 会报 "impossible constraint in 'asm'"。配合 "memory" clobber 足以阻止优化器
+    // 消除或重排排序调用。
     template <class T>
-    inline void DoNotOptimize(T&& val) {
-        asm volatile("" : "+r,m"(val) : : "memory");
+    inline void DoNotOptimize(T const& val) {
+        asm volatile("" : : "r,m"(val) : "memory");
     }
 #endif
 
@@ -108,7 +111,9 @@ void pdqsort_loop(Iter begin, Iter end, Compare comp, int bad_allowed, bool left
     while (true) {
         auto size = end - begin;
         if (size <= PDQ_INSERTION_THRESHOLD) {
-            if (leftmost) insertion_sort(begin, end, comp);
+            // 无论 leftmost 与否都必须完成排序：insertion_sort 自带 begin 边界保护，
+            // 直接调用即可。原实现写成 if (leftmost) 会漏排非最左子区间。
+            insertion_sort(begin, end, comp);
             return;
         }
         auto s2 = size / 2;
@@ -180,11 +185,13 @@ int count_run(Iter begin, Iter end, Compare comp) {
     auto n = end - begin;
     if (n < 2) return n;
     int run = 2;
-    if (!comp(*begin, *(begin + 1))) {
-        while (run < n && !comp(*(begin + run), *(begin + run - 1))) ++run;
-    } else {
+    // 分支判断必须与延伸条件一致：首对降序才走降序分支并 reverse。
+    // 原实现把两支写反，导致近有序数据里被误判成超长升序 run 而未排序。
+    if (comp(*(begin + 1), *begin)) {
         while (run < n && comp(*(begin + run), *(begin + run - 1))) ++run;
         std::reverse(begin, begin + run);
+    } else {
+        while (run < n && !comp(*(begin + run), *(begin + run - 1))) ++run;
     }
     return run;
 }
@@ -296,38 +303,77 @@ void sort(Iter begin, Iter end, Compare comp) {
 
 // ==================== Benchmark 测试框架 ====================
 
-// 验证排序结果 + 消费结果，双重防优化
-template <typename T>
-bool CheckSorted(const std::vector<T>& arr) {
+// 计时统一使用 steady_clock（单调时钟，不受系统时间调整影响），单位微秒
+using Clock = std::chrono::steady_clock;
+
+// 每次测量的最小单位是 1 微秒；调用方在数据拷贝之外计时，故不会把 memcpy 计入
+
+// ---------- 结果校验 ----------
+// 严格升序校验 + 消费结果，双重防优化
+// 入参刻意用非 const 引用：DoNotOptimize 的 "+r,m" 约束不接受 const 限定的操作数
+bool CheckSorted(std::vector<int>& arr) {
     for (size_t i = 1; i < arr.size(); ++i) {
-        if (arr[i] < arr[i-1]) return false;
+        if (arr[i] < arr[i - 1]) return false;
     }
     DoNotOptimize(arr.data());
     return true;
 }
 
-template <typename SortFunc>
-double measure_time(std::vector<int>& original, SortFunc sort_func, int runs, int warmup) {
+// partial_sort：前 k 个必须与全排序后的前 k 个完全一致
+bool CheckPartialSorted(std::vector<int>& arr, int k, const std::vector<int>& reference) {
+    for (int i = 0; i < k; ++i) {
+        if (arr[i] != reference[i]) return false;
+    }
+    DoNotOptimize(arr.data());
+    return true;
+}
+
+// nth_element：第 nth 个必须等于全排序后的对应元素，且满足左右分区性质
+bool CheckNthElement(std::vector<int>& arr, int nth, const std::vector<int>& reference) {
+    if (arr[nth] != reference[nth]) return false;
+    for (int i = 0; i < nth; ++i) {
+        if (arr[i] > arr[nth]) return false;
+    }
+    for (size_t i = nth + 1; i < arr.size(); ++i) {
+        if (arr[i] < arr[nth]) return false;
+    }
+    DoNotOptimize(arr.data());
+    return true;
+}
+
+// ---------- 计时 ----------
+// 数据拷贝发生在计时区间之外，仅测量算法本身；取 runs 次中的最快值（抗调度抖动）。
+// 返回微秒。
+template <typename BenchFunc>
+double measure_us(const std::vector<int>& original, BenchFunc func, int runs, int warmup) {
     std::vector<int> arr;
 
     for (int i = 0; i < warmup; ++i) {
         arr = original;
-        sort_func(arr.begin(), arr.end());
-        DoNotOptimize(arr);
-        CheckSorted(arr);
+        func(arr);
     }
 
-    auto start = std::chrono::high_resolution_clock::now();
+    double best = 1e18;
     for (int i = 0; i < runs; ++i) {
-        arr = original;
-        sort_func(arr.begin(), arr.end());
-        DoNotOptimize(arr);
-        CheckSorted(arr);
+        arr = original;                        // 拷贝不计入
+        auto start = Clock::now();
+        func(arr);
+        DoNotOptimize(arr.data());             // O(1) 屏障，防止排序被整体优化掉
+        auto end = Clock::now();
+        double us = std::chrono::duration<double, std::micro>(end - start).count();
+        if (us < best) best = us;
     }
-    auto end = std::chrono::high_resolution_clock::now();
+    return best;
+}
 
-    auto total_us = std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
-    return static_cast<double>(total_us) / runs / 1000.0;
+// 正确性校验放在计时之外单独执行一次，避免 O(n) 校验污染计时结果
+template <typename Func, typename Check>
+void verify(const std::vector<int>& original, Func func, Check check, const char* label) {
+    std::vector<int> arr = original;
+    func(arr);
+    if (!check(arr)) {
+        printf("  !! %s 结果错误\n", label);
+    }
 }
 
 // 测试数据生成器
@@ -452,36 +498,121 @@ int main(int argc, char** argv) {
         sizes = {10000, 50000, 100000, 500000, 1000000, 10000000};
     }
 
-    int warmup = 2;
-    int runs = 3;
+    const int warmup = 2;
+    const int runs = 3;
 
     for (int n : sizes) {
-        printf("Multi-N scan, runs=%d warmup=%d\n\n", runs, warmup);
+        // partial_sort 取前 k 小，k 随规模缩放但不小于 10
+        int k = std::max(10, n / 1000);
+        int nth = n / 2;
+
         printf("----- N=%d -----\n", n);
-        printf("%-20s %8s %8s %8s %8s\n", "TestCase", "ACES", "std", "pdqsort", "timsort");
-        printf("------------------------------------------------------------------------\n");
+        printf("单位：微秒(us)｜取 %d 次运行的最快值｜数据拷贝不计入计时\n\n", runs);
+
+        // ==================== 1. sort：四种不稳定算法横向对比 ====================
+        printf("[sort] 不稳定全排序 —— ACES / std::sort / pdqsort / timsort\n");
+        printf("%-22s %11s %11s %11s %11s %9s\n",
+               "TestCase", "ACES", "std::sort", "pdqsort", "timsort", "vs std");
+        printf("-----------------------------------------------------------------------------------\n");
 
         for (DataType type : test_cases) {
             auto data = generate_data(type, n, rng);
 
-            double aces_time = measure_time(data, [](std::vector<int>::iterator begin, std::vector<int>::iterator end) {
-                aces::sort(begin, end);
-            }, runs, warmup);
+            auto f_aces = [](std::vector<int>& v) { aces::sort(v.begin(), v.end()); };
+            auto f_std  = [](std::vector<int>& v) { std::sort(v.begin(), v.end()); };
+            auto f_pdq  = [](std::vector<int>& v) { pdqsort_ref::sort(v.begin(), v.end(), std::less<int>{}); };
+            auto f_tim  = [](std::vector<int>& v) { timsort_ref::sort(v.begin(), v.end(), std::less<int>{}); };
 
-            double std_time = measure_time(data, [](std::vector<int>::iterator begin, std::vector<int>::iterator end) {
-                std::sort(begin, end);
-            }, runs, warmup);
+            verify(data, f_aces, CheckSorted, "ACES sort");
+            verify(data, f_std,  CheckSorted, "std::sort");
+            verify(data, f_pdq,  CheckSorted, "pdqsort");
+            verify(data, f_tim,  CheckSorted, "timsort");
 
-            double pdq_time = measure_time(data, [](std::vector<int>::iterator begin, std::vector<int>::iterator end) {
-                pdqsort_ref::sort(begin, end, std::less<int>{});
-            }, runs, warmup);
+            double t_aces = measure_us(data, f_aces, runs, warmup);
+            double t_std  = measure_us(data, f_std,  runs, warmup);
+            double t_pdq  = measure_us(data, f_pdq,  runs, warmup);
+            double t_tim  = measure_us(data, f_tim,  runs, warmup);
 
-            double tim_time = measure_time(data, [](std::vector<int>::iterator begin, std::vector<int>::iterator end) {
-                timsort_ref::sort(begin, end, std::less<int>{});
-            }, runs, warmup);
+            printf("%-22s %11.1f %11.1f %11.1f %11.1f %8.2fx\n",
+                   get_type_name(type), t_aces, t_std, t_pdq, t_tim, t_std / t_aces);
+        }
+        printf("\n");
 
-            printf("%-20s %8.3fms %8.3fms %8.3fms %8.3fms\n",
-                   get_type_name(type), aces_time, std_time, pdq_time, tim_time);
+        // ==================== 2. stable_sort：稳定全排序对比 ====================
+        printf("[stable_sort] 稳定全排序 —— ACES / std::stable_sort\n");
+        printf("%-22s %11s %11s %9s\n", "TestCase", "ACES", "std", "vs std");
+        printf("-----------------------------------------------------\n");
+
+        for (DataType type : test_cases) {
+            auto data = generate_data(type, n, rng);
+
+            auto f_aces = [](std::vector<int>& v) { aces::stable_sort(v.begin(), v.end()); };
+            auto f_std  = [](std::vector<int>& v) { std::stable_sort(v.begin(), v.end()); };
+
+            verify(data, f_aces, CheckSorted, "ACES stable_sort");
+            verify(data, f_std,  CheckSorted, "std::stable_sort");
+
+            double t_aces = measure_us(data, f_aces, runs, warmup);
+            double t_std  = measure_us(data, f_std,  runs, warmup);
+
+            printf("%-22s %11.1f %11.1f %8.2fx\n",
+                   get_type_name(type), t_aces, t_std, t_std / t_aces);
+        }
+        printf("\n");
+
+        // ==================== 3. partial_sort：前 k 小 ====================
+        printf("[partial_sort] 取出前 %d 小并排序 —— ACES / std::partial_sort\n", k);
+        printf("%-22s %11s %11s %9s\n", "TestCase", "ACES", "std", "vs std");
+        printf("-----------------------------------------------------\n");
+
+        for (DataType type : test_cases) {
+            auto data = generate_data(type, n, rng);
+
+            std::vector<int> reference = data;          // 全排序参考值，计时之外计算
+            std::sort(reference.begin(), reference.end());
+
+            auto f_aces = [k](std::vector<int>& v) { aces::partial_sort(v.begin(), v.begin() + k, v.end()); };
+            auto f_std  = [k](std::vector<int>& v) { std::partial_sort(v.begin(), v.begin() + k, v.end()); };
+
+            auto check_partial = [k, &reference](std::vector<int>& v) {
+                return CheckPartialSorted(v, k, reference);
+            };
+            verify(data, f_aces, check_partial, "ACES partial_sort");
+            verify(data, f_std,  check_partial, "std::partial_sort");
+
+            double t_aces = measure_us(data, f_aces, runs, warmup);
+            double t_std  = measure_us(data, f_std,  runs, warmup);
+
+            printf("%-22s %11.1f %11.1f %8.2fx\n",
+                   get_type_name(type), t_aces, t_std, t_std / t_aces);
+        }
+        printf("\n");
+
+        // ==================== 4. nth_element：第 n 小 ====================
+        printf("[nth_element] 定位第 %d 小 (中位数) —— ACES / std::nth_element\n", nth);
+        printf("%-22s %11s %11s %9s\n", "TestCase", "ACES", "std", "vs std");
+        printf("-----------------------------------------------------\n");
+
+        for (DataType type : test_cases) {
+            auto data = generate_data(type, n, rng);
+
+            std::vector<int> reference = data;
+            std::sort(reference.begin(), reference.end());
+
+            auto f_aces = [nth](std::vector<int>& v) { aces::nth_element(v.begin(), v.begin() + nth, v.end()); };
+            auto f_std  = [nth](std::vector<int>& v) { std::nth_element(v.begin(), v.begin() + nth, v.end()); };
+
+            auto check_nth = [nth, &reference](std::vector<int>& v) {
+                return CheckNthElement(v, nth, reference);
+            };
+            verify(data, f_aces, check_nth, "ACES nth_element");
+            verify(data, f_std,  check_nth, "std::nth_element");
+
+            double t_aces = measure_us(data, f_aces, runs, warmup);
+            double t_std  = measure_us(data, f_std,  runs, warmup);
+
+            printf("%-22s %11.1f %11.1f %8.2fx\n",
+                   get_type_name(type), t_aces, t_std, t_std / t_aces);
         }
         printf("\n");
     }
