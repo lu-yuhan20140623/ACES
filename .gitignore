@@ -1,32 +1,37 @@
-# Prerequisites
-*.d
+# 构建产物
+build/
+cmake-build-*/
+out/
 
-# Compiled Object files
-*.slo
-*.lo
+# 可执行文件与目标文件
+*.exe
+*.out
+*.app
 *.o
 *.obj
-
-# Precompiled Headers
-*.gch
-*.pch
-
-# Compiled Dynamic libraries
+*.d
+*.a
+*.lib
 *.so
 *.dylib
 *.dll
 
-# Fortran module files
-*.mod
-*.smod
+# 预编译头
+*.gch
+*.pch
 
-# Compiled Static libraries
-*.lai
-*.la
-*.a
-*.lib
+# IDE / 编辑器
+.vscode/
+.idea/
+*.user
+*.suo
+*.sdf
+*.opensdf
+*.VC.db
+.cache/
+compile_commands.json
 
-# Executables
-*.exe
-*.out
-*.app
+# 系统文件
+.DS_Store
+Thumbs.db
+desktop.ini
