@@ -1,7 +1,7 @@
 ﻿#if defined(_MSC_VER)
     #pragma execution_character_set("utf-8")  // 仅 MSVC 需要；GCC/Clang 默认按 UTF-8 处理源码
 #endif
-#include "aces.h"
+#include "../aces.h"
 
 #include <algorithm>
 #include <chrono>
@@ -342,25 +342,52 @@ bool CheckNthElement(std::vector<int>& arr, int nth, const std::vector<int>& ref
 }
 
 // ---------- 计时 ----------
-// 数据拷贝发生在计时区间之外，仅测量算法本身；取 runs 次中的最快值（抗调度抖动）。
-// 返回微秒。
+// 单次操作耗时下限目标：低于该值时串行执行多份独立拷贝并取平均，
+// 避免短操作落进时钟分辨率/调度抖动里被读成 0.0（小规模常见）。
+constexpr double MIN_MEASURE_US = 2000.0;
+constexpr size_t MAX_COPIES     = 64;
+
+// 返回微秒。拷贝发生在计时区间之外，仅测量算法本身；取 runs 次中的最快值。
 template <typename BenchFunc>
 double measure_us(const std::vector<int>& original, BenchFunc func, int runs, int warmup) {
-    std::vector<int> arr;
-
-    for (int i = 0; i < warmup; ++i) {
-        arr = original;
-        func(arr);
+    // 预热
+    {
+        std::vector<int> arr = original;
+        for (int i = 0; i < warmup; ++i) {
+            arr = original;
+            func(arr);
+        }
     }
 
-    double best = 1e18;
+    // 第一遍：单份测量
+    double single = 1e18;
     for (int i = 0; i < runs; ++i) {
-        arr = original;                        // 拷贝不计入
+        std::vector<int> arr = original;       // 拷贝不计入
         auto start = Clock::now();
         func(arr);
         DoNotOptimize(arr.data());             // O(1) 屏障，防止排序被整体优化掉
         auto end = Clock::now();
         double us = std::chrono::duration<double, std::micro>(end - start).count();
+        if (us < single) single = us;
+    }
+    if (single >= MIN_MEASURE_US) return single;
+
+    // 第二遍：单份过短，串行多份后取平均
+    size_t copies = (single > 0.0)
+                  ? (size_t)std::min<double>(MAX_COPIES, std::ceil(MIN_MEASURE_US / single))
+                  : MAX_COPIES;
+    if (copies < 2) copies = 2;
+
+    double best = 1e18;
+    for (int i = 0; i < runs; ++i) {
+        std::vector<std::vector<int>> pool(copies, original);   // 拷贝在计时之外
+        auto start = Clock::now();
+        for (auto& v : pool) {
+            func(v);
+            DoNotOptimize(v.data());
+        }
+        auto end = Clock::now();
+        double us = std::chrono::duration<double, std::micro>(end - start).count() / (double)copies;
         if (us < best) best = us;
     }
     return best;

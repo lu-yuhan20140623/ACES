@@ -1,10 +1,11 @@
 /**
- * ACES v1.17.0 — Almost-sorted Optimization Sorting Library
+ * ACES v1.18.0 — Almost-sorted Optimization Sorting Library
  * Header-only, C++17+, depends only on the standard library.
  *
  * Public API (namespace aces):
  *   sort(first, last [, comp])            — unstable, optimized for nearly-sorted data
- *   stable_sort(first, last [, comp])     — stable, recursive merge sort
+ *   stable_sort(first, last [, comp])     — stable; 整型+默认 less 走 LSD 基数排序，
+ *                                           其余走自底向上归并 + ping-pong 缓冲
  *   partial_sort(first, mid, last [, comp]) — heap-based, unstable
  *   nth_element(first, nth, last [, comp])  — introselect, unstable
  *   release_buffer<T>()                   — free thread-local buffer memory
@@ -19,6 +20,11 @@
  *                           └─ 其它 → pdqsort，按重复密度选择分区方式
  *                                 ├─ 重复密集 → three_way_partition (DNF)
  *                                 └─ 低重复   → two-way partition（带 already_partitioned 早退）
+ *
+ * stable_sort() routing:
+ *   已升序 → 返回 ｜ 严格递减 → reverse
+ *   整型 + 默认 less：规模 ≤ 65536 或数据无结构（随机/重复密集/锯齿）→ LSD 基数排序
+ *   其余（大数组且有结构 / 自定义比较器 / 非整型）→ 自底向上归并 + ping-pong
  *
  * Requirements on value type T:
  *   - nothrow move constructible and assignable (enforced via static_assert)
@@ -37,6 +43,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <cmath>
 #include <new>
 #include <stdexcept>
@@ -48,16 +55,18 @@
 
 // ==================== Version ====================
 #define ACES_VERSION_MAJOR   1
-#define ACES_VERSION_MINOR   17
+#define ACES_VERSION_MINOR   18
 #define ACES_VERSION_PATCH    0
-#define ACES_VERSION_STRING "1.17.0"
+#define ACES_VERSION_STRING "1.18.0"
 #define ACES_BUILD_DATE      __DATE__
 
 namespace aces {
 
 // ==================== Public tunable constants ====================
 inline constexpr int INSERTION_SORT_THRESHOLD   = 24;
-inline constexpr int STABLE_INSERTION_THRESHOLD  = 24;
+inline constexpr int STABLE_INSERTION_THRESHOLD  = 16;
+inline constexpr int STABLE_RADIX_MIN_N          = 1024;
+inline constexpr int STABLE_RADIX_SMALL_N        = 65536;
 inline constexpr int MAX_STACK_DEPTH             = 128;
 inline constexpr int BAD_PARTITION_LIMIT         = 3;
 inline constexpr int NINETHER_THRESHOLD          = 128;
@@ -600,9 +609,16 @@ void nth_element_impl(Iterator first, Iterator nth, Iterator last, Compare comp)
     insertion_sort_with_sentinel(first, last, comp);
 }
 
-// ==================== 11. Stable sort (NEW: recursive merge + binary insertion) ====================
+// ==================== 11. Stable sort (bottom-up merge + ping-pong) ====================
+//
+// 设计要点（与原「递归 + 每次搬回」实现相比）：
+//   1. 自底向上归并，无递归调用开销；
+//   2. ping-pong：相邻两轮在「主数组」与「缓冲」之间交替，每轮访存 2n（原实现每层 3n：
+//      写缓冲 + 读缓冲 + 写回原数组），末轮若落在缓冲才整体搬回一次；
+//   3. 两块若已整体就序（左块最大 <= 右块最小）直接搬运，不做逐个比较；
+//   4. 严格递减数据整体 reverse —— 稳定排序语义安全的前提是「无相等元素」，扫描时判定。
 
-// already_sorted: O(n) check, stable early exit
+// already_sorted: O(n) 升序检查，可被向量化（单一 OR 归约），是快路径的关键
 template <typename Iterator, typename Compare>
 bool already_sorted(Iterator first, Iterator last, Compare comp) {
     for (auto it = first + 1; it != last; ++it) {
@@ -611,24 +627,182 @@ bool already_sorted(Iterator first, Iterator last, Compare comp) {
     return true;
 }
 
-// stable_merge_sort_rec: recursive merge sort, STABLE
+// strictly_descending: O(n) 严格递减检查（无相等元素，故整体 reverse 保持稳定语义）
 template <typename Iterator, typename Compare>
-void stable_merge_sort_rec(Iterator first, Iterator last, Compare comp,
-                           typename std::iterator_traits<Iterator>::value_type* buffer) {
-    int n = last - first;
-    if (n <= 1) return;
-    if (n <= STABLE_INSERTION_THRESHOLD) {
-        binary_insertion_sort(first, last, comp);  // stable
+bool strictly_descending(Iterator first, Iterator last, Compare comp) {
+    for (auto it = first + 1; it != last; ++it) {
+        if (!comp(*it, *(it - 1))) return false;
+    }
+    return true;
+}
+
+// merge_run: 稳定归并 [first,mid) 与 [mid,last)，结果写入 dest（不搬回）
+template <typename ValueType, typename Compare>
+void merge_run(ValueType* first, ValueType* mid, ValueType* last,
+               ValueType* dest, Compare comp) {
+    if (!comp(*mid, *(mid - 1))) {          // 左块最大 <= 右块最小，整体已就序
+        std::move(first, last, dest);
         return;
     }
+    ValueType* left  = first;
+    ValueType* right = mid;
+    while (left != mid && right != last) {
+        // 相等时先取左块，保证稳定性
+        if (!comp(*right, *left)) *dest++ = std::move(*left++);
+        else                      *dest++ = std::move(*right++);
+    }
+    if (left  != mid)  std::move(left,  mid,  dest);
+    if (right != last) std::move(right, last, dest);
+}
 
-    Iterator mid = first + n / 2;
-    stable_merge_sort_rec(first, mid, comp, buffer);
-    stable_merge_sort_rec(mid, last, comp, buffer);
-    merge_two_adaptive(first, mid, last, buffer, comp);  // stable merge
+// stable_sort_buffered: 自底向上归并 + ping-pong，STABLE
+// 要求 first 指向连续内存（ValueType* 可寻址），与 sort 路径的缓冲使用方式一致
+template <typename ValueType, typename Compare>
+void stable_sort_buffered(ValueType* base, int n, ValueType* buffer, Compare comp) {
+    const int block = STABLE_INSERTION_THRESHOLD;
+
+    // 阶段 1：每 block 个元素用二分插入排成有序小块
+    for (int i = 0; i < n; i += block) {
+        int e = (i + block < n) ? i + block : n;
+        if (e - i > 1) binary_insertion_sort(base + i, base + e, comp);
+    }
+
+    // 阶段 2：两两归并，方向在 base / buffer 之间交替
+    bool in_buffer = false;
+    for (int width = block; width < n; width *= 2) {
+        ValueType* src = in_buffer ? buffer : base;
+        ValueType* dst = in_buffer ? base   : buffer;
+        for (int i = 0; i < n; i += 2 * width) {
+            int mid = (i + width    < n) ? i + width    : n;
+            int end = (i + 2 * width < n) ? i + 2 * width : n;
+            if (mid >= end) {
+                std::move(src + i, src + end, dst + i);   // 尾部单块，原样搬运
+            } else {
+                merge_run(src + i, src + mid, src + end, dst + i, comp);
+            }
+        }
+        in_buffer = !in_buffer;
+    }
+    if (in_buffer) std::move(buffer, buffer + n, base);   // 结果落在缓冲，搬回
+}
+
+// ==================== 11b. Stable radix sort (LSD, integral keys only) ====================
+//
+// 仅用于「整型 + 默认 less」：LSD 基数排序是稳定的（同键保持原始相对顺序），
+// 且整数键只需少数几趟「计数 → 前缀和 → 散射」，没有比较分支，实测远快于归并。
+//
+// 两处关键优化：
+//   1. 11 位数字（32 位键只需 3 趟，而非 8 位的 4 趟）；
+//   2. 一趟读把「所有趟」的桶计数都统计好，省掉后几趟的独立计数读；
+//   3. 某趟若全部键落在同一个桶（值域很窄，如只有 10 种取值），该趟是恒等变换，跳过。
+
+// 整型的「数值序 ⇒ 无符号二进制序」映射：signed 需翻转最高位，负数才排在正数之前
+template <typename T>
+inline auto radix_key(T value) {
+    using U = typename std::make_unsigned<T>::type;
+    U key = static_cast<U>(value);
+    if constexpr (std::is_signed<T>::value) {
+        key ^= static_cast<U>(U(1) << (sizeof(T) * 8 - 1));
+    }
+    return key;
+}
+
+template <typename T>
+void radix_sort_stable(T* base, int n, T* buffer) {
+    constexpr int TOTAL_BITS = sizeof(T) * 8;
+    constexpr int RADIX_BITS = (TOTAL_BITS <= 32) ? 11 : 8;
+    constexpr int RADIX_SIZE = 1 << RADIX_BITS;
+    constexpr int MASK       = RADIX_SIZE - 1;
+    constexpr int PASSES     = (TOTAL_BITS + RADIX_BITS - 1) / RADIX_BITS;
+
+    int counts[PASSES][RADIX_SIZE];
+    std::memset(counts, 0, sizeof(counts));
+
+    for (int i = 0; i < n; ++i) {           // 单趟读，统计全部趟
+        auto key = radix_key(base[i]);
+        for (int d = 0; d < PASSES; ++d) {
+            ++counts[d][(key >> (d * RADIX_BITS)) & MASK];
+        }
+    }
+
+    T* src = base;
+    T* dst = buffer;
+    for (int d = 0; d < PASSES; ++d) {
+        int* c = counts[d];
+        int occupied = 0;
+        for (int b = 0; b < RADIX_SIZE; ++b) occupied += (c[b] != 0);
+        if (occupied <= 1) continue;        // 该位无区分度，跳过这一趟
+
+        int sum = 0;
+        for (int b = 0; b < RADIX_SIZE; ++b) {
+            int t = c[b];
+            c[b] = sum;
+            sum += t;
+        }
+        const int shift = d * RADIX_BITS;
+        for (int i = 0; i < n; ++i) {       // 从左到右散射 ⇒ 稳定
+            dst[c[(radix_key(src[i]) >> shift) & MASK]++] = src[i];
+        }
+        std::swap(src, dst);                 // ping-pong
+    }
+    if (src != base) std::move(src, src + n, base);
+}
+
+// 基数路径的启用条件：整型（bool 除外）+ 默认 less
+template <typename T, typename Compare>
+struct use_stable_radix
+    : std::integral_constant<bool,
+          std::is_integral<T>::value
+          && !std::is_same<T, bool>::value
+          && (std::is_same<Compare, std::less<>>::value
+              || std::is_same<Compare, std::less<T>>::value)> {};
+
+// ==================== 11c. Stable routing heuristics ====================
+//
+// 基数排序的成本与数据形态无关（固定几趟），而归并在「有结构」的数据上（近有序、
+// pipe organ 这类长单调段）显著更快；所以先用极低成本采样判断要不要走归并。
+//
+// sampled_descent_ratio: 均匀采样 1024 个相邻对，估计「逆序相邻对」占比。
+//   近有序数据极低（1% 交换 ≈ 2%，0.1% 交换 ≈ 0.2%），随机/重复/锯齿 ≈ 37%~50%。
+template <typename Iterator, typename Compare>
+double sampled_descent_ratio(Iterator first, int n, Compare comp) {
+    int samples = 1024;
+    if (samples > n - 1) samples = n - 1;
+    if (samples < 1) return 0.0;
+
+    int stride = (n - 1) / samples;   // >= 1
+    int descents = 0;
+    for (int s = 0; s < samples; ++s) {
+        int i = 1 + s * stride;
+        if (i >= n) break;
+        if (comp(first[i], first[i - 1])) ++descents;
+    }
+    return (double)descents / samples;
+}
+
+// has_long_monotone_prefix: 数据开头是否存在很长的单调前缀（pipe organ 的上升段、
+// 逆序数据的下降段）。只扫描前缀且上限为 min(n/16, 8192) 步，随机数据几乎零开销。
+template <typename Iterator, typename Compare>
+bool has_long_monotone_prefix(Iterator first, int n, Compare comp) {
+    int cap = n / 16;
+    if (cap > 8192) cap = 8192;
+    if (cap < 2) cap = 2;
+
+    int up = 1, down = 1;
+    for (int i = 1; i < n; ++i) {
+        if (comp(first[i - 1], first[i]))      { ++up;   down = 1; }
+        else if (comp(first[i], first[i - 1])) { ++down; up = 1; }
+        else                                   { ++up; }   // 相等：非降序方向不断
+        if (up >= cap || down >= cap) return true;
+        if (i >= cap) return false;
+    }
+    return true;   // 整段单调（n <= cap）
 }
 
 // stable_sort_impl: stable router
+//   1. 已升序 → 直接返回；严格递减 → 整体 reverse（无相等元素，稳定语义安全）
+//   2. 整型 + 默认 less 且数据「无结构」→ 基数排序
+//   3. 其余 → 自底向上归并 + ping-pong
 template <typename Iterator, typename Compare>
 void stable_sort_impl(Iterator first, Iterator last, Compare comp) {
     int n = last - first;
@@ -638,16 +812,42 @@ void stable_sort_impl(Iterator first, Iterator last, Compare comp) {
         return;
     }
 
+    // 升序检查只有单一归约，可向量化；它是「已排序」快路径的关键，必须单独先做
     if (already_sorted(first, last, comp)) return;
 
+    // 采样极廉价；只有全部采样对都逆序时才有必要做完整的严格递减校验
+    double descents = sampled_descent_ratio(first, n, comp);
+    if (descents > 0.999) {
+        if (strictly_descending(first, last, comp)) {
+            std::reverse(first, last);
+            return;
+        }
+    }
+
     using ValueType = typename std::iterator_traits<Iterator>::value_type;
+
+    // 有结构的数据（近有序 / 长单调段）交给归并；归并对这类数据比基数排序更省
+    bool structured = true;
+    if constexpr (use_stable_radix<ValueType, Compare>::value) {
+        structured = (descents < 0.125) || has_long_monotone_prefix(first, n, comp);
+    }
+
     ValueType* buffer = get_or_alloc_buffer<ValueType>(n);
     if (!buffer) {
         std::stable_sort(first, last, comp);  // bad_alloc fallback
         return;
     }
 
-    stable_merge_sort_rec(first, last, comp, buffer);
+    if constexpr (use_stable_radix<ValueType, Compare>::value) {
+        // 规模很小或能装进缓存时，基数排序固定的几趟散射比归并更省；
+        // 大数组且有结构（近有序 / 长单调段）时归并更省，交给下面的归并路径。
+        bool use_radix = (n >= STABLE_RADIX_MIN_N) && (!structured || n <= STABLE_RADIX_SMALL_N);
+        if (use_radix) {
+            radix_sort_stable(&*first, n, buffer);
+            return;
+        }
+    }
+    stable_sort_buffered(&*first, n, buffer, comp);
 }
 
 } // namespace detail

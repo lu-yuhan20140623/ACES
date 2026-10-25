@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <string>
@@ -118,10 +119,64 @@ void test_selection() {
     check(partitioned, "nth_element 左侧不大于、右侧大于该元素");
 }
 
+// 稳定排序的整型基数路径：覆盖负数、无符号、64 位、值域极窄
+template <typename T>
+void test_radix_type(const std::string& name) {
+    std::mt19937 rng(20261025);
+    const int n = 5000;   // 超过 STABLE_RADIX_MIN_N，确保走基数路径
+
+    std::vector<T> v(n);
+    for (auto& x : v) {
+        // 用全范围随机数：T 若为有符号型必然出现负数，可检验符号位翻转是否正确
+        x = static_cast<T>(static_cast<unsigned long long>(rng()) *
+                           static_cast<unsigned long long>(rng()));
+    }
+    std::vector<T> expect = v;
+    aces::stable_sort(v.begin(), v.end());
+    std::sort(expect.begin(), expect.end());
+    check(v == expect, "stable_sort 基数路径（" + name + "，全范围随机）");
+
+    // 值域极窄：多趟应被跳过；同时验证相等元素密集时结果仍正确
+    std::fill(v.begin(), v.end(), static_cast<T>(7));
+    expect = v;
+    aces::stable_sort(v.begin(), v.end());
+    check(v == expect, "stable_sort 基数路径（" + name + "，全部相等）");
+
+    // 已排好序 / 严格逆序，检验两条快路径（窄类型放不下 5000 个不同值，跳过）
+    if constexpr (static_cast<long long>(std::numeric_limits<T>::max()) >= n - 1) {
+        for (int i = 0; i < n; ++i) v[i] = static_cast<T>(i);
+        expect = v;
+        aces::stable_sort(v.begin(), v.end());
+        check(v == expect, "stable_sort 基数路径（" + name + "，已升序）");
+
+        std::reverse(v.begin(), v.end());
+        aces::stable_sort(v.begin(), v.end());
+        check(v == expect, "stable_sort 基数路径（" + name + "，严格逆序）");
+    }
+}
+
+void test_stable_radix() {
+    std::cout << "稳定排序基数路径\n";
+    test_radix_type<int>("int");
+    test_radix_type<long long>("long long");
+    test_radix_type<unsigned int>("unsigned int");
+    test_radix_type<unsigned long long>("unsigned long long");
+    test_radix_type<short>("short");
+    test_radix_type<signed char>("signed char");
+
+    // 整型但带自定义比较器 → 必须回落到归并路径，且结果仍正确
+    std::vector<int> v(5000);
+    std::mt19937 rng(7);
+    for (auto& x : v) x = static_cast<int>(rng() % 1000) - 500;
+    std::vector<int> expect = v;
+    aces::stable_sort(v.begin(), v.end(), std::greater<>{});
+    std::sort(expect.begin(), expect.end(), std::greater<>{});
+    check(v == expect, "stable_sort 自定义比较器（整型）结果正确");
+}
+
 // 与 std::sort 结果逐元素比对，覆盖大量随机形态
 void test_fuzz() {
     std::cout << "随机模糊测试\n";
-
     std::mt19937 rng(20260825);
 
     for (int iter = 0; iter < 300; ++iter) {
@@ -175,6 +230,7 @@ int main() {
 
     test_edges();
     test_stability();
+    test_stable_radix();
     test_selection();
     test_fuzz();
 
