@@ -1,7 +1,8 @@
-﻿#if defined(_MSC_VER)
+#if defined(_MSC_VER)
     #pragma execution_character_set("utf-8")  // 仅 MSVC 需要；GCC/Clang 默认按 UTF-8 处理源码
 #endif
 #include "../aces.h"
+#include "antiqsort.h"
 
 #include <algorithm>
 #include <chrono>
@@ -12,6 +13,7 @@
 #include <cmath>
 #include <functional>
 #include <string>
+#include <type_traits>
 
 // ==================== 平台兼容与防优化宏 ====================
 #ifdef _WIN32
@@ -301,6 +303,43 @@ void sort(Iter begin, Iter end, Compare comp) {
 }
 } // namespace timsort_ref
 
+// ==================== 参考算法：无防护的朴素快排（对抗性测试对照） ====================
+// 以首元素为枢轴、Lomuto 划分、递归较小一侧。没有任何坏划分检测，
+// 用来验证 antiqsort 对手确实构造出了最坏情况：若该对照未显著退化，
+// 说明对手无效，ACES 在其上的表现也就说明不了什么。
+namespace naive_qsort {
+
+template <class T, class Comp>
+int lomuto_partition(T* a, int n, Comp comp) {
+    int k = 0;
+    for (int i = 1; i < n; ++i) {
+        if (comp(a[i], a[0])) {
+            ++k;
+            std::swap(a[k], a[i]);
+        }
+    }
+    std::swap(a[0], a[k]);
+    return k;
+}
+
+// 只递归较小一侧，避免极端划分导致栈溢出（时间仍是 O(n²)）
+template <class T, class Comp>
+void sort(T* a, int n, Comp comp) {
+    while (n > 1) {
+        int k = lomuto_partition(a, n, comp);
+        if (k < n - 1 - k) {
+            sort(a, k, comp);
+            a += k + 1;
+            n -= k + 1;
+        } else {
+            sort(a + k + 1, n - k - 1, comp);
+            n = k;
+        }
+    }
+}
+
+} // namespace naive_qsort
+
 // ==================== Benchmark 测试框架 ====================
 
 // 计时统一使用 steady_clock（单调时钟，不受系统时间调整影响），单位微秒
@@ -346,13 +385,14 @@ bool CheckNthElement(std::vector<int>& arr, int nth, const std::vector<int>& ref
 // 避免短操作落进时钟分辨率/调度抖动里被读成 0.0（小规模常见）。
 constexpr double MIN_MEASURE_US = 2000.0;
 constexpr size_t MAX_COPIES     = 64;
+constexpr size_t COPY_BUDGET    = 64u << 20;   // 多份拷贝的总内存上限（64MB）
 
 // 返回微秒。拷贝发生在计时区间之外，仅测量算法本身；取 runs 次中的最快值。
-template <typename BenchFunc>
-double measure_us(const std::vector<int>& original, BenchFunc func, int runs, int warmup) {
+template <typename T, typename BenchFunc>
+double measure_us(const std::vector<T>& original, BenchFunc func, int runs, int warmup) {
     // 预热
     {
-        std::vector<int> arr = original;
+        std::vector<T> arr = original;
         for (int i = 0; i < warmup; ++i) {
             arr = original;
             func(arr);
@@ -362,7 +402,7 @@ double measure_us(const std::vector<int>& original, BenchFunc func, int runs, in
     // 第一遍：单份测量
     double single = 1e18;
     for (int i = 0; i < runs; ++i) {
-        std::vector<int> arr = original;       // 拷贝不计入
+        std::vector<T> arr = original;         // 拷贝不计入
         auto start = Clock::now();
         func(arr);
         DoNotOptimize(arr.data());             // O(1) 屏障，防止排序被整体优化掉
@@ -378,9 +418,14 @@ double measure_us(const std::vector<int>& original, BenchFunc func, int runs, in
                   : MAX_COPIES;
     if (copies < 2) copies = 2;
 
+    // 大元素（如 std::string）拷贝量大，按内存预算再收紧一次
+    size_t elem_bytes = sizeof(T) > 0 ? sizeof(T) : 1;
+    size_t budget_copies = std::max<size_t>(2, COPY_BUDGET / (elem_bytes * std::max<size_t>(original.size(), 1)));
+    copies = std::min(copies, budget_copies);
+
     double best = 1e18;
     for (int i = 0; i < runs; ++i) {
-        std::vector<std::vector<int>> pool(copies, original);   // 拷贝在计时之外
+        std::vector<std::vector<T>> pool(copies, original);   // 拷贝在计时之外
         auto start = Clock::now();
         for (auto& v : pool) {
             func(v);
@@ -401,6 +446,111 @@ void verify(const std::vector<int>& original, Func func, Check check, const char
     if (!check(arr)) {
         printf("  !! %s 结果错误\n", label);
     }
+}
+
+// 任意值类型的结果校验（同样放在计时之外）
+template <typename T, typename Func, typename Check>
+void verify_typed(const std::vector<T>& original, Func func, Check check, const char* label) {
+    std::vector<T> arr = original;
+    func(arr);
+    if (!check(arr)) {
+        printf("  !! %s 结果错误\n", label);
+    }
+}
+
+// ---------- 任意值类型的计时（用于「类型与比较器」分组） ----------
+// 与 measure_us 同一套方法：拷贝在计时之外、取最快值、短耗时串行多份取平均。
+// 唯一差别是多一道内存上限：值类型可能是 std::string，64 份拷贝会吃掉大量内存，
+// 因此按 COPY_BUDGET_BYTES 反推允许的最大份数。
+constexpr size_t COPY_BUDGET_BYTES = size_t(32) << 20;
+
+template <typename T, typename BenchFunc>
+double measure_typed_us(const std::vector<T>& original, BenchFunc func, int runs, int warmup) {
+    {
+        std::vector<T> arr = original;
+        for (int i = 0; i < warmup; ++i) {
+            arr = original;
+            func(arr);
+        }
+    }
+
+    double single = 1e18;
+    for (int i = 0; i < runs; ++i) {
+        std::vector<T> arr = original;
+        auto start = Clock::now();
+        func(arr);
+        DoNotOptimize(arr.data());
+        auto end = Clock::now();
+        double us = std::chrono::duration<double, std::micro>(end - start).count();
+        if (us < single) single = us;
+    }
+    if (single >= MIN_MEASURE_US) return single;
+
+    size_t by_time = (single > 0.0)
+                   ? (size_t)std::min<double>(MAX_COPIES, std::ceil(MIN_MEASURE_US / single))
+                   : MAX_COPIES;
+    size_t per_copy = original.size() * sizeof(T);
+    size_t by_mem = (per_copy > 0) ? std::max<size_t>(2, COPY_BUDGET_BYTES / per_copy) : MAX_COPIES;
+    size_t copies = std::max<size_t>(2, std::min(by_time, by_mem));
+
+    double best = 1e18;
+    for (int i = 0; i < runs; ++i) {
+        std::vector<std::vector<T>> pool(copies, original);
+        auto start = Clock::now();
+        for (auto& v : pool) {
+            func(v);
+            DoNotOptimize(v.data());
+        }
+        auto end = Clock::now();
+        double us = std::chrono::duration<double, std::micro>(end - start).count() / (double)copies;
+        if (us < best) best = us;
+    }
+    return best;
+}
+
+// ==================== 类型与比较器：被测组合 ====================
+struct Record {
+    int key;
+    int payload;   // 原下标，用于校验稳定排序是否保持同键元素的相对顺序
+};
+
+// 按「键」构造目标类型的值。各类型的构造都保持键的相对大小（字典序与数值序一致），
+// 这样同一条数据形态可以套用到所有类型上。
+template <typename T>
+std::vector<T> make_typed(const std::vector<int>& keys) {
+    std::vector<T> out(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if constexpr (std::is_same<T, Record>::value) {
+            out[i] = Record{keys[i], (int)i};
+        } else if constexpr (std::is_same<T, std::string>::value) {
+            char buf[24];
+            std::snprintf(buf, sizeof(buf), "%06d", keys[i]);   // 定宽补零，字典序 == 数值序
+            out[i] = std::string(buf);
+        } else {
+            out[i] = static_cast<T>(keys[i]);
+        }
+    }
+    return out;
+}
+
+template <typename T>
+bool CheckAscending(const std::vector<T>& v) {
+    return std::is_sorted(v.begin(), v.end());
+}
+
+bool CheckRecordByKey(const std::vector<Record>& v) {
+    for (size_t i = 1; i < v.size(); ++i) {
+        if (v[i].key < v[i - 1].key) return false;
+    }
+    return true;
+}
+
+bool CheckRecordStable(const std::vector<Record>& v) {
+    for (size_t i = 1; i < v.size(); ++i) {
+        if (v[i].key < v[i - 1].key) return false;
+        if (v[i].key == v[i - 1].key && v[i].payload < v[i - 1].payload) return false;
+    }
+    return true;
 }
 
 // 测试数据生成器
@@ -493,6 +643,137 @@ const char* get_type_name(DataType type) {
         case DataType::PERTURB_PO_1: return "扰动pipe organ(1%)";
         default: return "Unknown";
     }
+}
+
+// ---------- 分组 5：不同值类型与比较器 ----------
+template <typename T, typename Comp>
+void run_type_combo(const char* label,
+                    const std::vector<DataType>& shapes,
+                    const std::vector<std::vector<int>>& keys_by_shape,
+                    Comp comp, int runs, int warmup) {
+    for (size_t s = 0; s < shapes.size(); ++s) {
+        std::vector<T> data = make_typed<T>(keys_by_shape[s]);
+
+        auto f_aces   = [comp](std::vector<T>& v) { aces::sort(v.begin(), v.end(), comp); };
+        auto f_std    = [comp](std::vector<T>& v) { std::sort(v.begin(), v.end(), comp); };
+        auto f_aces_s = [comp](std::vector<T>& v) { aces::stable_sort(v.begin(), v.end(), comp); };
+        auto f_std_s  = [comp](std::vector<T>& v) { std::stable_sort(v.begin(), v.end(), comp); };
+
+        // Record 的同键元素可区分，能直接校验稳定性；其它类型只校验有序
+        auto check_sort = [comp](const std::vector<T>& v) {
+            if constexpr (std::is_same<T, Record>::value) return CheckRecordByKey(v);
+            else return std::is_sorted(v.begin(), v.end(), comp);
+        };
+        auto check_stable = [comp](const std::vector<T>& v) {
+            if constexpr (std::is_same<T, Record>::value) return CheckRecordStable(v);
+            else return std::is_sorted(v.begin(), v.end(), comp);
+        };
+
+        verify_typed(data, f_aces,   check_sort,   "ACES sort");
+        verify_typed(data, f_std,    check_sort,   "std::sort");
+        verify_typed(data, f_aces_s, check_stable, "ACES stable_sort");
+        verify_typed(data, f_std_s,  check_stable, "std::stable_sort");
+
+        double ta  = measure_typed_us(data, f_aces,   runs, warmup);
+        double ts  = measure_typed_us(data, f_std,    runs, warmup);
+        double tas = measure_typed_us(data, f_aces_s, runs, warmup);
+        double tss = measure_typed_us(data, f_std_s,  runs, warmup);
+
+        printf("%-24s %-20s %11.1f %11.1f %11.1f %11.1f\n",
+               label, get_type_name(shapes[s]), ta, ts, tas, tss);
+    }
+}
+
+void bench_types(int n) {
+    const std::vector<DataType> shapes = {
+        DataType::RANDOM, DataType::SORTED, DataType::ALMOST_SORTED,
+        DataType::MANY_DUP, DataType::PIPE_ORGAN
+    };
+
+    std::mt19937 rng(1234);
+    std::vector<std::vector<int>> keys;
+    for (DataType s : shapes) keys.push_back(generate_data(s, n, rng));
+
+    const int runs = 3;
+    const int warmup = 2;
+
+    printf("[类型与比较器] N=%d —— 不同值类型 / 比较器下 ACES 与标准库对比\n", n);
+    printf("单位：微秒(us)｜取 %d 次运行的最快值｜排序结果在计时之外校验\n", runs);
+    printf("%-24s %-20s %11s %11s %11s %11s\n",
+           "类型 / 比较器", "场景", "sort(ACES)", "sort(std)", "stable(ACES)", "stable(std)");
+    printf("--------------------------------------------------------------------------------------\n");
+
+    run_type_combo<int>("int / std::less<>", shapes, keys, std::less<>{}, runs, warmup);
+    run_type_combo<long long>("long long / std::less<>", shapes, keys, std::less<>{}, runs, warmup);
+    run_type_combo<double>("double / std::less<>", shapes, keys, std::less<>{}, runs, warmup);
+    run_type_combo<std::string>("std::string / std::less<>", shapes, keys, std::less<>{}, runs, warmup);
+    run_type_combo<Record>("Record / 按 key 比较", shapes, keys,
+                           [](const Record& a, const Record& b) { return a.key < b.key; },
+                           runs, warmup);
+    run_type_combo<int>("int / std::greater<>", shapes, keys, std::greater<>{}, runs, warmup);
+    run_type_combo<int>("int / 按低 8 位比较", shapes, keys,
+                        [](int a, int b) { return (a & 0xFF) < (b & 0xFF); },
+                        runs, warmup);
+    printf("\n");
+}
+
+// ---------- 分组 6：antiqsort 对抗性输入 ----------
+// 对手按比较现场定值，因此数据本身没有意义，规模取 2 万（足够体现 O(n²) vs O(n log n)）。
+// 关键看两点：朴素快排（对照）必须显著退化，证明对手有效；ACES 必须保持 O(n log n) 且结果正确。
+void bench_antiqsort() {
+    const int n = 20000;
+
+    std::vector<int> handles(n);
+    std::iota(handles.begin(), handles.end(), 0);
+
+    printf("[antiqsort] 对抗性比较序列（McIlroy 对手）—— n=%d\n", n);
+    printf("参考量级：n·log2(n) ≈ %.0f｜n²/2 ≈ %.0f\n", n * std::log2((double)n), 0.5 * n * n);
+    printf("%-34s %12s %15s %8s\n", "算法", "耗时(us)", "比较次数", "校验");
+    printf("---------------------------------------------------------------------------\n");
+
+    // 对照：无坏划分检测的朴素快排，只跑一次（O(n²) 很慢）
+    {
+        std::vector<int> v = handles;
+        AntiQsortAdversary adv(n);
+        auto t0 = Clock::now();
+        naive_qsort::sort(v.data(), n, std::ref(adv));
+        auto t1 = Clock::now();
+        double us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+        bool ok = CheckAdversaryOrder(v, adv);
+        printf("%-34s %12.1f %15lld %8s\n", "naive_qsort（无防护，对照）", us,
+               adv.comparisons(), ok ? "OK" : "!! 错误");
+    }
+
+    auto bench_algo = [&](const char* label, auto algo) {
+        double best = 1e18;
+        long long comparisons = 0;
+        bool ok = true;
+        for (int r = 0; r < 3; ++r) {
+            std::vector<int> v = handles;
+            AntiQsortAdversary adv(n);      // 每轮重置对手状态
+            auto t0 = Clock::now();
+            algo(v, adv);
+            auto t1 = Clock::now();
+            best = std::min(best, std::chrono::duration<double, std::micro>(t1 - t0).count());
+            comparisons = adv.comparisons();
+            if (!CheckAdversaryOrder(v, adv)) ok = false;
+        }
+        printf("%-34s %12.1f %15lld %8s\n", label, best, comparisons, ok ? "OK" : "!! 错误");
+    };
+
+    bench_algo("ACES sort", [](std::vector<int>& v, AntiQsortAdversary& a) {
+        aces::sort(v.begin(), v.end(), std::ref(a));
+    });
+    bench_algo("std::sort", [](std::vector<int>& v, AntiQsortAdversary& a) {
+        std::sort(v.begin(), v.end(), std::ref(a));
+    });
+    bench_algo("ACES stable_sort", [](std::vector<int>& v, AntiQsortAdversary& a) {
+        aces::stable_sort(v.begin(), v.end(), std::ref(a));
+    });
+    bench_algo("std::stable_sort", [](std::vector<int>& v, AntiQsortAdversary& a) {
+        std::stable_sort(v.begin(), v.end(), std::ref(a));
+    });
+    printf("\n");
 }
 
 int main(int argc, char** argv) {
@@ -643,6 +924,10 @@ int main(int argc, char** argv) {
         }
         printf("\n");
     }
+
+    // 两个附加分组与规模无关各跑一次：值类型/比较器覆盖、对抗性输入
+    bench_types(100000);
+    bench_antiqsort();
 
     return 0;
 }
