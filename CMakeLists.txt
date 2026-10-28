@@ -47,4 +47,7 @@ endif()
 if(ACES_BUILD_BENCHMARK)
     add_executable(aces_benchmark benchmark/benchmark.cpp)
     target_link_libraries(aces_benchmark PRIVATE ACES::aces)
+
+    add_executable(aces_adversarial benchmark/adversarial.cpp)
+    target_link_libraries(aces_adversarial PRIVATE ACES::aces)
 endif()
