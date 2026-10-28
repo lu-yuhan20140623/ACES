@@ -11,7 +11,7 @@ Header-only 排序库，面向**近有序 / 结构化**数据优化，同时在�
 - 稳定的 `stable_sort` 对整型键走 LSD 基数排序，其余走自底向上归并 + ping-pong 缓冲
 - 另提供 `partial_sort` / `nth_element`
 
-当前版本 **1.18.1**，变更见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本 **1.18.2**，变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
