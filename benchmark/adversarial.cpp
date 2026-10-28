@@ -98,23 +98,23 @@ std::vector<int> gen_trend_spoof(int n, std::mt19937& rng) {
 
 // 攻击点 2：pipe organ 检测只在中点之后看 200 个相邻对，下降比例 > 0.6 就 reverse 后半段，
 // 且置 prefer_merge = true（该标记会跳过 run 数判据，强制走自然归并）。
-// 在中点后放 300 个严格递减元素，配合攻击点 1，可把随机数据强行推入碎 run 归并。
-std::vector<int> gen_pipe_spoof(int n, std::mt19937& rng) {
+// down_len 是「下降样本」的长度：把它调小即可做强度阶梯，观察判据在什么强度下失效。
+std::vector<int> gen_pipe_spoof(int n, std::mt19937& rng, int down_len) {
     auto d = gen_random(n, rng);
     for (int i = 0; i < 200 && i < n; ++i) d[i] = i;         // 骗 trend
     int mid = n / 2;
-    for (int k = 0; k < 300 && mid + k < n; ++k) d[mid + k] = n - k;   // 骗 pipe organ
+    for (int k = 0; k < down_len && mid + k < n; ++k) d[mid + k] = n - k;   // 骗 pipe organ
     return d;
 }
 
 // 攻击点 3：likely_many_duplicates 等距采样 64 个元素，相邻相等对数 >= 8 就判重复密集，
 // 转而使用 DNF 三路分区（它没有 already_partitioned 早退信号）。
-// 在近有序数据里把 40 个采样点改成同一个值，即可在不影响整体的前提下切到 DNF。
-std::vector<int> gen_dup_spoof(int n, std::mt19937& rng) {
+// dup_points 控制「同值采样点」个数，与阈值 8 对照可看出判据余量。
+std::vector<int> gen_dup_spoof(int n, std::mt19937& rng, int dup_points) {
     auto d = gen_near_sorted(n, rng, n / 1000);
     const int S = 64;
     int step = (n - 1) / (S - 1);
-    for (int s = 0; s < 40; ++s) {
+    for (int s = 0; s < dup_points && s < S; ++s) {
         int idx = 1 + s * step;
         if (idx < n) d[idx] = 0;
     }
@@ -144,29 +144,31 @@ std::vector<int> gen_desc_prefix(int n, std::mt19937& rng) {
     return d;
 }
 
-// 攻击点 6（stable）：has_long_monotone_prefix 上限 min(n/16, 8192)。
-// 只要开头 8192 个元素单调递增，随机数据就被判为「有结构」，从基数排序改走归并。
-std::vector<int> gen_stable_prefix(int n, std::mt19937& rng, bool spoof) {
+// 攻击点 6（stable）：旧判据是「长单调前缀 → 有结构 → 归并」，前缀上限 min(n/16, 8192)。
+// prefix_len 即伪造的单调前缀长度，用强度阶梯观察改小的前缀是否仍能骗过判据。
+std::vector<int> gen_stable_prefix(int n, std::mt19937& rng, int prefix_len) {
     auto d = gen_random(n, rng);
-    int cap = std::min(n / 16, 8192);
-    if (spoof) {
-        for (int i = 1; i < cap; ++i) d[i] = i;
-    } else {
-        std::shuffle(d.begin(), d.begin() + cap, rng);
-    }
+    for (int i = 1; i < prefix_len && i < n; ++i) d[i] = i;
     return d;
 }
 
-// 攻击点 7（stable）：sampled_descent_ratio 只取 1024 个等距相邻对，
-// 逐对修正成升序即可让整体随机数据被判为近有序（descents < 0.125）。
-std::vector<int> gen_stable_descent_spoof(int n, std::mt19937& rng) {
+// 攻击点 7（stable）：sampled_descent_ratio 取固定步长的 1024 个相邻对，
+// 逐对修正成升序即可让整体随机数据被判为近有序。samples 可调，用于验证
+// 「把采样点改得更多」是否还能绕过判据。
+std::vector<int> gen_stable_descent_spoof(int n, std::mt19937& rng, int samples) {
     auto d = gen_random(n, rng);
-    int samples = 1024;
     int stride = (n - 1) / samples;
     for (int s = 0; s < samples; ++s) {
         int i = 1 + s * stride;
         if (i < n && d[i] < d[i - 1]) std::swap(d[i], d[i - 1]);
     }
+    return d;
+}
+
+// 真实的结构化数据：pipe organ 与近有序，用来确认「修复判据」没有误伤合法场景
+std::vector<int> gen_pipe_organ(int n) {
+    std::vector<int> d(n);
+    for (int i = 0; i < n; ++i) d[i] = (i < n / 2) ? i : (n - i);
     return d;
 }
 
@@ -208,6 +210,23 @@ void bench_stable_case(const char* name, const char* mech,
                 name, da, dt, ds, dt / da, ds / da, ca, da / ca, mech);
 }
 
+// 结构数据的保留验证：这类数据本身就该走「有结构」路径，没有可对照的抹特征版本，
+// 代价列不适用，只看与同类实现的比值——修复判据不能把它们一起挡在门外。
+void bench_stable_shape(const char* name, const char* mech, const std::vector<int>& data) {
+    auto f_aces = [](std::vector<int>& v) { aces::stable_sort(v.begin(), v.end()); };
+    auto f_tim  = [](std::vector<int>& v) { timsort_ref::sort(v.begin(), v.end(), std::less<>{}); };
+    auto f_std  = [](std::vector<int>& v) { std::stable_sort(v.begin(), v.end()); };
+
+    { std::vector<int> a = data; f_aces(a); if (!ok_sorted(a)) std::printf("  !! %s 结果错误\n", name); }
+
+    double da = measure(data, f_aces);
+    double dt = measure(data, f_tim);
+    double ds = measure(data, f_std);
+
+    std::printf("%-26s %10.1f %10.1f %10.1f %8.2fx %8.2fx %11s %7s   %s\n",
+                name, da, dt, ds, dt / da, ds / da, "—", "—", mech);
+}
+
 int main() {
     #ifdef _WIN32
         SetConsoleOutputCP(65001);
@@ -234,14 +253,24 @@ int main() {
         bench_sort_case("趋势采样欺骗", "detect_trend 只看前 200 对", spoof, ctrl);
     }
     {
-        auto spoof = gen_pipe_spoof(n, rng);
+        auto spoof = gen_pipe_spoof(n, rng, 300);
         auto ctrl  = gen_random(n, rng);
-        bench_sort_case("pipe organ 误判", "中点后 200 对下降>0.6→强归并", spoof, ctrl);
+        bench_sort_case("pipe organ 误判(300)", "中点后 200 对下降>0.6→强归并", spoof, ctrl);
     }
     {
-        auto spoof = gen_dup_spoof(n, rng);
+        auto spoof = gen_pipe_spoof(n, rng, 150);
+        auto ctrl  = gen_random(n, rng);
+        bench_sort_case("pipe organ 误判(150)", "强度减半，看判据余量", spoof, ctrl);
+    }
+    {
+        auto spoof = gen_dup_spoof(n, rng, 40);
         auto ctrl  = gen_near_sorted(n, rng, n / 1000);
-        bench_sort_case("重复采样欺骗→DNF", "40 个采样点同值即判重复密集", spoof, ctrl);
+        bench_sort_case("重复采样欺骗(40点)", "40 个采样点同值即判重复密集", spoof, ctrl);
+    }
+    {
+        auto spoof = gen_dup_spoof(n, rng, 10);
+        auto ctrl  = gen_near_sorted(n, rng, n / 1000);
+        bench_sort_case("重复采样欺骗(10点)", "贴着阈值 8 的余量测试", spoof, ctrl);
     }
     {
         auto spoof = gen_sorted_blocks(n, rng, 1000);
@@ -262,15 +291,36 @@ int main() {
     std::printf("-------------------------------------------------------------------------------------------------------------\n");
 
     {
-        auto spoof = gen_stable_prefix(ns, rng, true);
-        auto ctrl  = gen_stable_prefix(ns, rng, false);
-        bench_stable_case("8192 单调前缀", "基数排序被改判为「有结构」", spoof, ctrl);
+        auto ctrl = gen_random(ns, rng);
+        bench_stable_case("8192 单调前缀", "旧判据：前缀即判「有结构」", gen_stable_prefix(ns, rng, 8192), ctrl);
     }
     {
-        auto spoof = gen_stable_descent_spoof(ns, rng);
-        auto ctrl  = gen_random(ns, rng);
-        bench_stable_case("1024 采样对修正", "descents<0.125 即判近有序", spoof, ctrl);
+        auto ctrl = gen_random(ns, rng);
+        bench_stable_case("4096 单调前缀", "前缀减半", gen_stable_prefix(ns, rng, 4096), ctrl);
     }
+    {
+        auto ctrl = gen_random(ns, rng);
+        bench_stable_case("1024 采样对修正", "旧判据：descents<0.125 即判近有序",
+                          gen_stable_descent_spoof(ns, rng, 1024), ctrl);
+    }
+    {
+        auto ctrl = gen_random(ns, rng);
+        bench_stable_case("2048 采样对修正", "把采样点改得更多", gen_stable_descent_spoof(ns, rng, 2048), ctrl);
+    }
+    {
+        auto ctrl = gen_random(ns, rng);
+        bench_stable_case("16384 采样对修正", "16 倍采样点，逼近全量", gen_stable_descent_spoof(ns, rng, 16384), ctrl);
+    }
+    std::printf("\n");
+
+    std::printf("----- stable_sort 结构数据保留验证：N=%d -----\n", ns);
+    std::printf("判据收紧后不能把合法结构化数据一起挡在门外，代价列不适用\n");
+    std::printf("%-26s %10s %10s %10s %8s %8s %11s %7s   %s\n",
+                "场景", "ACES(us)", "timsort", "std(us)", "vs tim", "vs std", "对照ACES", "代价", "说明");
+    std::printf("-------------------------------------------------------------------------------------------------------------\n");
+    bench_stable_shape("pipe organ（真实）", "长上升段 + 长下降段，靠 gallop 折叠", gen_pipe_organ(ns));
+    bench_stable_shape("近有序 0.1% 交换", "真实近有序，应仍走归并", gen_near_sorted(ns, rng, ns / 1000));
+    bench_stable_shape("近有序 1% 交换", "descents 约 2%，仍在阈值内", gen_near_sorted(ns, rng, ns / 100));
     std::printf("\n");
 
     return 0;

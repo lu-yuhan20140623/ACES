@@ -1,11 +1,11 @@
 /**
- * ACES v1.18.2 — Almost-sorted Optimization Sorting Library
+ * ACES v1.19.0 — Almost-sorted Optimization Sorting Library
  * Header-only, C++17+, depends only on the standard library.
  *
  * Public API (namespace aces):
  *   sort(first, last [, comp])            — unstable, optimized for nearly-sorted data
  *   stable_sort(first, last [, comp])     — stable; 整型+默认 less 走 LSD 基数排序，
- *                                           其余走自底向上归并 + ping-pong 缓冲
+ *                                           其余走自然 run 归并（ping-pong 缓冲 + galloping）
  *   partial_sort(first, mid, last [, comp]) — heap-based, unstable
  *   nth_element(first, nth, last [, comp])  — introselect, unstable
  *   release_buffer<T>()                   — free thread-local buffer memory
@@ -55,9 +55,9 @@
 
 // ==================== Version ====================
 #define ACES_VERSION_MAJOR   1
-#define ACES_VERSION_MINOR   18
-#define ACES_VERSION_PATCH    2
-#define ACES_VERSION_STRING "1.18.2"
+#define ACES_VERSION_MINOR   19
+#define ACES_VERSION_PATCH    0
+#define ACES_VERSION_STRING "1.19.0"
 #define ACES_BUILD_DATE      __DATE__
 
 namespace aces {
@@ -637,6 +637,11 @@ bool strictly_descending(Iterator first, Iterator last, Compare comp) {
 }
 
 // merge_run: 稳定归并 [first,mid) 与 [mid,last)，结果写入 dest（不搬回）
+// 连续从一侧取走 MIN_GALLOP 个元素后切换为 galloping 模式：用一次二分查出
+// 「这一侧还有多少元素可以连续取走」，整段搬运。超长有序段（pipe organ 的上升段、
+// 近有序数据的空隙）因此从逐元素比较降为 O(log n)，这是相对 timsort 的关键补齐。
+inline constexpr int MERGE_MIN_GALLOP = 7;
+
 template <typename ValueType, typename Compare>
 void merge_run(ValueType* first, ValueType* mid, ValueType* last,
                ValueType* dest, Compare comp) {
@@ -646,44 +651,101 @@ void merge_run(ValueType* first, ValueType* mid, ValueType* last,
     }
     ValueType* left  = first;
     ValueType* right = mid;
+    int left_wins  = 0;
+    int right_wins = 0;
+
     while (left != mid && right != last) {
-        // 相等时先取左块，保证稳定性
-        if (!comp(*right, *left)) *dest++ = std::move(*left++);
-        else                      *dest++ = std::move(*right++);
+        if (!comp(*right, *left)) {
+            // 相等时先取左块，保证稳定性
+            *dest++ = std::move(*left++);
+            ++left_wins;
+            right_wins = 0;
+            if (left_wins >= MERGE_MIN_GALLOP) {
+                // 左块中所有 <= 右块当前元素的都该先输出（相等也取左）
+                ValueType* stop = std::upper_bound(left, mid, *right, comp);
+                std::move(left, stop, dest);
+                dest += stop - left;
+                left  = stop;
+                left_wins = 0;
+            }
+        } else {
+            *dest++ = std::move(*right++);
+            ++right_wins;
+            left_wins = 0;
+            if (right_wins >= MERGE_MIN_GALLOP) {
+                // 右块中所有 < 左块当前元素的都该先输出（相等仍取左）
+                ValueType* stop = std::lower_bound(right, last, *left, comp);
+                std::move(right, stop, dest);
+                dest += stop - right;
+                right  = stop;
+                right_wins = 0;
+            }
+        }
     }
     if (left  != mid)  std::move(left,  mid,  dest);
     if (right != last) std::move(right, last, dest);
 }
 
-// stable_sort_buffered: 自底向上归并 + ping-pong，STABLE
-// 要求 first 指向连续内存（ValueType* 可寻址），与 sort 路径的缓冲使用方式一致
+// ==================== 11a. Stable run detection + ping-pong merge ====================
+// 旧实现按固定块宽（24）两两归并，与数据形态无关：pipe organ 这种「两个超长 run」
+// 也要做 log2(n/24) ≈ 17 轮全量搬运。改为先扫出自然 run，再按 run 两两归并，
+// 上面那种数据只剩 1 轮，近有序数据也会因为 run 变长而大幅减少轮数。
+//
+// 稳定性：升序 run 允许相等元素直接保留；只有「严格递减」的 run 才整体 reverse，
+// 此时 run 内不存在相等元素，反转不会交换任何等价元素的相对次序。
+
+// detect_stable_runs: 扫描出自然 run；短于 MIN_RUN 的用二分插入补齐（已有序的前缀
+// 不会做多余移动）。run_ends 预先 reserve，避免扫描中途分配失败。
 template <typename ValueType, typename Compare>
-void stable_sort_buffered(ValueType* base, int n, ValueType* buffer, Compare comp) {
-    const int block = STABLE_INSERTION_THRESHOLD;
-
-    // 阶段 1：每 block 个元素用二分插入排成有序小块
-    for (int i = 0; i < n; i += block) {
-        int e = (i + block < n) ? i + block : n;
-        if (e - i > 1) binary_insertion_sort(base + i, base + e, comp);
-    }
-
-    // 阶段 2：两两归并，方向在 base / buffer 之间交替
-    bool in_buffer = false;
-    for (int width = block; width < n; width *= 2) {
-        ValueType* src = in_buffer ? buffer : base;
-        ValueType* dst = in_buffer ? base   : buffer;
-        for (int i = 0; i < n; i += 2 * width) {
-            int mid = (i + width    < n) ? i + width    : n;
-            int end = (i + 2 * width < n) ? i + 2 * width : n;
-            if (mid >= end) {
-                std::move(src + i, src + end, dst + i);   // 尾部单块，原样搬运
+void detect_stable_runs(ValueType* base, int n, std::vector<int>& run_ends, Compare comp) {
+    const int min_run = STABLE_INSERTION_THRESHOLD;
+    int i = 0;
+    while (i < n) {
+        int j = i + 1;
+        if (j < n) {
+            if (comp(base[j], base[i])) {
+                while (j < n && comp(base[j], base[j - 1])) ++j;   // 严格递减
+                std::reverse(base + i, base + j);
             } else {
-                merge_run(src + i, src + mid, src + end, dst + i, comp);
+                while (j < n && !comp(base[j], base[j - 1])) ++j;  // 非降序（相等不断）
             }
         }
-        in_buffer = !in_buffer;
+        if (j - i < min_run) {
+            int e = (i + min_run < n) ? i + min_run : n;
+            if (e - i > 1) binary_insertion_sort(base + i, base + e, comp);
+            j = e;
+        }
+        run_ends.push_back(j);
+        i = j;
     }
-    if (in_buffer) std::move(buffer, buffer + n, base);   // 结果落在缓冲，搬回
+}
+
+// stable_merge_runs: 相邻 run 两两归并，方向在 base / buffer 之间交替（每轮 2n 访存）
+template <typename ValueType, typename Compare>
+void stable_merge_runs(ValueType* base, int n, ValueType* buffer,
+                       std::vector<int>& run_ends, Compare comp) {
+    ValueType* src = base;
+    ValueType* dst = buffer;
+    bool in_place = true;
+
+    std::vector<int> next;
+    next.reserve(run_ends.size() / 2 + 1);
+
+    while (run_ends.size() > 1) {
+        next.clear();
+        for (size_t k = 0; k < run_ends.size(); k += 2) {
+            int start = (k == 0) ? 0 : run_ends[k - 1];
+            int mid   = run_ends[k];
+            int end   = (k + 1 < run_ends.size()) ? run_ends[k + 1] : n;
+            if (mid >= end) std::move(src + start, src + end, dst + start);   // 奇数尾块
+            else            merge_run(src + start, src + mid, src + end, dst + start, comp);
+            next.push_back(end);
+        }
+        run_ends.swap(next);
+        std::swap(src, dst);
+        in_place = !in_place;
+    }
+    if (!in_place) std::move(src, src + n, base);   // 结果落在缓冲，搬回
 }
 
 // ==================== 11b. Stable radix sort (LSD, integral keys only) ====================
@@ -780,29 +842,83 @@ double sampled_descent_ratio(Iterator first, int n, Compare comp) {
     return (double)descents / samples;
 }
 
-// has_long_monotone_prefix: 数据开头是否存在很长的单调前缀（pipe organ 的上升段、
-// 逆序数据的下降段）。只扫描前缀且上限为 min(n/16, 8192) 步，随机数据几乎零开销。
+// near_sorted_verified: 采样判为近有序后，做一次全量复核，逆序对比例一旦超过阈值
+// 立即返回 false。这是对抗「只修改采样点」的关键——把采样点逐个修成升序的随机数据
+// 在第一次交叉阈值的检查点就会失败（约 12.5% 的线性读），而真实近有序数据才会走完
+// 整段扫描，其成本与随后的归并同量级。
 template <typename Iterator, typename Compare>
-bool has_long_monotone_prefix(Iterator first, int n, Compare comp) {
-    int cap = n / 16;
-    if (cap > 8192) cap = 8192;
-    if (cap < 2) cap = 2;
-
-    int up = 1, down = 1;
+bool near_sorted_verified(Iterator first, int n, Compare comp, double limit) {
+    int allowed = (int)(limit * (double)n) + 16;
+    int descents = 0;
     for (int i = 1; i < n; ++i) {
-        if (comp(first[i - 1], first[i]))      { ++up;   down = 1; }
-        else if (comp(first[i], first[i - 1])) { ++down; up = 1; }
-        else                                   { ++up; }   // 相等：非降序方向不断
-        if (up >= cap || down >= cap) return true;
-        if (i >= cap) return false;
+        if (comp(first[i], first[i - 1])) {
+            if (++descents > allowed) return false;
+        }
     }
-    return true;   // 整段单调（n <= cap）
+    return true;
+}
+
+// looks_like_pipe_organ: 中点之后的 200 个相邻对里下降占比 > 0.6。与 sort 路径同一判据，
+// 但这里只作为「候选」——真正决定走不走归并由随后的 run 统计确认（见 stable_merge_attempt）。
+template <typename Iterator, typename Compare>
+bool looks_like_pipe_organ(Iterator first, int n, Compare comp) {
+    int total = 0, dec = 0;
+    for (int i = n / 2 + 1; i < n && total < CHECK_LIMIT; ++i, ++total) {
+        if (comp(first[i], first[i - 1])) ++dec;
+    }
+    return total > 0 && (double)dec / total > 0.6;
+}
+
+// run_structure_gate: 只做「数 run」的纯扫描，不做插入排序。run 数超过 max_runs 时
+// 立即返回 false，让调用方改走基数排序。
+// 注意必须按「最大单调段」计数，而不是数逆序对：pipe organ 的整个下降段虽然含 n/2 个
+// 逆序对，却只是一个 run；按逆序对计数会把这类结构化数据误判成碎 run。
+template <typename ValueType, typename Compare>
+bool run_structure_gate(ValueType* base, int n, int max_runs, Compare comp) {
+    int runs = 0;
+    int i = 1;
+    while (i < n) {
+        if (comp(base[i], base[i - 1])) {
+            while (i < n && comp(base[i], base[i - 1])) ++i;
+        } else {
+            while (i < n && !comp(base[i], base[i - 1])) ++i;
+        }
+        if (++runs > max_runs) return false;
+    }
+    return true;
+}
+
+// stable_merge_attempt: 扫描自然 run（短 run 用二分插入补齐）后归并。返回 true 表示已完成。
+//   allow_decline = true  → 先过 run 结构闸门，碎 run 场景返回 false 交给基数排序
+//   allow_decline = false → 没有基数排序可用（非整型/自定义比较器），无条件归并
+// 判定基于真实的 run 计数而非采样，这是抗欺骗的关键：伪造采样点改不了 run 数。
+template <typename ValueType, typename Compare>
+bool stable_merge_attempt(ValueType* base, int n, ValueType* buffer,
+                          Compare comp, bool allow_decline) {
+    if (allow_decline && !run_structure_gate(base, n, n / 32, comp)) return false;
+
+    std::vector<int> run_ends;
+    try {
+        run_ends.reserve(n / STABLE_INSERTION_THRESHOLD + 2);
+        detect_stable_runs(base, n, run_ends, comp);
+    } catch (const std::bad_alloc&) {
+        if (!allow_decline) std::stable_sort(base, base + n, comp);
+        return !allow_decline;
+    } catch (const std::length_error&) {
+        if (!allow_decline) std::stable_sort(base, base + n, comp);
+        return !allow_decline;
+    }
+
+    if (run_ends.size() <= 1) return true;   // 单 run = 已有序
+    stable_merge_runs(base, n, buffer, run_ends, comp);
+    return true;
 }
 
 // stable_sort_impl: stable router
 //   1. 已升序 → 直接返回；严格递减 → 整体 reverse（无相等元素，稳定语义安全）
-//   2. 整型 + 默认 less 且数据「无结构」→ 基数排序
-//   3. 其余 → 自底向上归并 + ping-pong
+//   2. 近有序（采样 + 全量复核）或 pipe organ → 自然 run 归并（run 统计不达标则退回基数）
+//   3. 整型 + 默认 less 的其余情形 → 基数排序
+//   4. 其余值类型 / 比较器 → 自然 run 归并（无基数排序可用）
 template <typename Iterator, typename Compare>
 void stable_sort_impl(Iterator first, Iterator last, Compare comp) {
     int n = last - first;
@@ -826,12 +942,6 @@ void stable_sort_impl(Iterator first, Iterator last, Compare comp) {
 
     using ValueType = typename std::iterator_traits<Iterator>::value_type;
 
-    // 有结构的数据（近有序 / 长单调段）交给归并；归并对这类数据比基数排序更省
-    bool structured = true;
-    if constexpr (use_stable_radix<ValueType, Compare>::value) {
-        structured = (descents < 0.125) || has_long_monotone_prefix(first, n, comp);
-    }
-
     ValueType* buffer = get_or_alloc_buffer<ValueType>(n);
     if (!buffer) {
         std::stable_sort(first, last, comp);  // bad_alloc fallback
@@ -839,15 +949,24 @@ void stable_sort_impl(Iterator first, Iterator last, Compare comp) {
     }
 
     if constexpr (use_stable_radix<ValueType, Compare>::value) {
-        // 规模很小或能装进缓存时，基数排序固定的几趟散射比归并更省；
-        // 大数组且有结构（近有序 / 长单调段）时归并更省，交给下面的归并路径。
-        bool use_radix = (n >= STABLE_RADIX_MIN_N) && (!structured || n <= STABLE_RADIX_SMALL_N);
-        if (use_radix) {
+        // 小数组直接走基数排序：固定的几趟散射比建 run 表更省
+        if (n <= STABLE_RADIX_SMALL_N) {
             radix_sort_stable(&*first, n, buffer);
             return;
         }
+
+        // 采样只用来「挑候选」，最终由 run 统计决定。两步配合下，伪造采样点或伪造
+        // 单调前缀都骗不到归并：随机数据的 run 数约为 n/24，远超 n/64 这条线。
+        bool near_sorted = (descents < 0.125) && near_sorted_verified(first, n, comp, 0.125);
+        bool candidate = near_sorted || looks_like_pipe_organ(first, n, comp);
+
+        bool merged = false;
+        if (candidate) merged = stable_merge_attempt(&*first, n, buffer, comp, true);
+        if (!merged) radix_sort_stable(&*first, n, buffer);
+        return;
     }
-    stable_sort_buffered(&*first, n, buffer, comp);
+
+    stable_merge_attempt(&*first, n, buffer, comp, false);
 }
 
 } // namespace detail
