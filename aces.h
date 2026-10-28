@@ -1,5 +1,5 @@
 /**
- * ACES v1.19.0 — Almost-sorted Optimization Sorting Library
+ * ACES v1.19.1 — Almost-sorted Optimization Sorting Library
  * Header-only, C++17+, depends only on the standard library.
  *
  * Public API (namespace aces):
@@ -56,8 +56,8 @@
 // ==================== Version ====================
 #define ACES_VERSION_MAJOR   1
 #define ACES_VERSION_MINOR   19
-#define ACES_VERSION_PATCH    0
-#define ACES_VERSION_STRING "1.19.0"
+#define ACES_VERSION_PATCH    1
+#define ACES_VERSION_STRING "1.19.1"
 #define ACES_BUILD_DATE      __DATE__
 
 namespace aces {
@@ -844,15 +844,20 @@ double sampled_descent_ratio(Iterator first, int n, Compare comp) {
 
 // near_sorted_verified: 采样判为近有序后，做一次全量复核，逆序对比例一旦超过阈值
 // 立即返回 false。这是对抗「只修改采样点」的关键——把采样点逐个修成升序的随机数据
-// 在第一次交叉阈值的检查点就会失败（约 12.5% 的线性读），而真实近有序数据才会走完
-// 整段扫描，其成本与随后的归并同量级。
+// 在前几百个元素内就会因前缀逆序比例超限而失败；真实近有序数据才会走完整段扫描，
+// 其成本与随后的归并同量级。
 template <typename Iterator, typename Compare>
 bool near_sorted_verified(Iterator first, int n, Compare comp, double limit) {
-    int allowed = (int)(limit * (double)n) + 16;
+    // 逐前缀判定：一旦当前前缀的逆序比例明确超限即返回 false。
+    // 旧写法只在 descents > limit*n 时才退出，随机数据要扫过约 25% 的数组才失败，
+    // 对抗场景下凭空多出一段可观的扫描开销；改为按比例随下标收紧后，
+    // 随机数据在几百个元素内就会被拒绝。余量 +64 用于吸收小样本波动，
+    // 保证真实近有序数据（逆序比例远低于 limit）不会被前缀判定误杀。
     int descents = 0;
     for (int i = 1; i < n; ++i) {
         if (comp(first[i], first[i - 1])) {
-            if (++descents > allowed) return false;
+            ++descents;
+            if ((double)descents > limit * (double)i + 64.0) return false;
         }
     }
     return true;
