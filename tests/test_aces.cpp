@@ -15,11 +15,14 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <iostream>
 #include <limits>
+#include <memory_resource>
 #include <new>
 #include <numeric>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -30,22 +33,45 @@
 // ==================== 堆分配计数（用于断言原地接口零分配） ====================
 // 替换全局 operator new：只计数，仍转交 malloc。operator delete 必须一并替换，
 // 保证分配与释放走同一套底层实现。
+// g_fail_allocs > 0 时按次数注入 std::bad_alloc（SIZE_MAX 表示此后一直失败），
+// 用于验证库在内存耗尽时仍能正确排序。
 static std::size_t g_alloc_count = 0;
+static std::size_t g_fail_allocs = 0;
+static const std::size_t FAIL_ALWAYS = (std::numeric_limits<std::size_t>::max)();
 
-void* operator new(std::size_t size) {
-    ++g_alloc_count;
+static void* alloc_or_throw(std::size_t size) {
+    if (g_fail_allocs > 0) {
+        if (g_fail_allocs != FAIL_ALWAYS) --g_fail_allocs;
+        throw std::bad_alloc();
+    }
     if (void* p = std::malloc(size ? size : 1)) return p;
     throw std::bad_alloc();
 }
+
+// 全局替换 new/delete 后，new 走 malloc、delete 走 free 是完全合法的一对，
+// 但 GCC/Clang 的 -Wmismatched-new-delete 会把「new 配 free」当成不匹配告警，
+// 在 vector 等内联的分配/释放点刷屏。这里对整个替换块局部关闭该告警。
+#if defined(__GNUC__)
+    #pragma GCC diagnostic push
+    #pragma GCC diagnostic ignored "-Wmismatched-new-delete"
+#endif
+
+void* operator new(std::size_t size) {
+    ++g_alloc_count;
+    return alloc_or_throw(size);
+}
 void* operator new[](std::size_t size) {
     ++g_alloc_count;
-    if (void* p = std::malloc(size ? size : 1)) return p;
-    throw std::bad_alloc();
+    return alloc_or_throw(size);
 }
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete[](void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+
+#if defined(__GNUC__)
+    #pragma GCC diagnostic pop
+#endif
 
 namespace {
 
@@ -525,6 +551,229 @@ void test_fuzz() {
     }
 }
 
+// ==================== 鲁棒性：分配失败 / 抛出比较器 / 重入 / 非连续区间 ====================
+// 这些是「工业级」契约里最容易静默出错的部分：内存耗尽、用户比较器抛异常、
+// 比较器内再次调用排序、容器内存不连续。验证结果始终正确、异常始终传播。
+void test_robustness() {
+    std::cout << "鲁棒性（分配失败、抛出比较器、重入、非连续区间）\n";
+
+    auto cmp_key = [](const Record& a, const Record& b) { return a.key < b.key; };
+    std::mt19937 rng(20261105);
+
+    // ---- 1. 注入 std::bad_alloc：库必须自己降级，不把异常抛给调用方，结果仍正确稳定 ----
+    {
+        std::vector<Record> v(4000);
+        for (int i = 0; i < 4000; ++i) v[i] = Record{static_cast<int>(rng() % 500), i};
+        std::vector<Record> expect = v;
+        std::stable_sort(expect.begin(), expect.end(), cmp_key);
+
+        std::vector<Record> a = v, b = v;
+        g_fail_allocs = FAIL_ALWAYS;
+        bool threw_a = false, threw_b = false;
+        try { aces::stable_sort(a.begin(), a.end(), cmp_key); } catch (...) { threw_a = true; }
+        try { aces::stable_sort_inplace(b.begin(), b.end(), cmp_key); } catch (...) { threw_b = true; }
+        g_fail_allocs = 0;
+
+        check(!threw_a, "stable_sort：O(n) 缓冲分配失败时不向调用方抛异常");
+        check(!threw_b, "stable_sort_inplace：小缓冲分配失败时不向调用方抛异常");
+        check(a == expect, "stable_sort：分配失败后结果仍正确且稳定（走 O(n) 兜底链）");
+        check(b == expect, "stable_sort_inplace：分配失败后结果仍正确且稳定（走零分配兜底）");
+    }
+    {
+        // sort 的高有序路径会申请缓冲；分配失败必须退回 pdqsort 而不是崩溃
+        std::vector<int> v(4000);
+        std::iota(v.begin(), v.end(), 0);
+        for (int k = 0; k < 20; ++k) std::swap(v[rng() % 4000], v[rng() % 4000]);
+        std::vector<int> expect = v;
+        std::sort(expect.begin(), expect.end());
+
+        g_fail_allocs = FAIL_ALWAYS;
+        bool threw = false;
+        try { aces::sort(v.begin(), v.end()); } catch (...) { threw = true; }
+        g_fail_allocs = 0;
+
+        check(!threw, "sort：缓冲分配失败时不向调用方抛异常");
+        check(v == expect, "sort：缓冲分配失败后仍正确排序（退回 pdqsort）");
+    }
+
+    // ---- 2. 用户比较器抛出异常：异常原样传播，元素仍只是被重排（不丢失、不重复）----
+    {
+        std::vector<int> v(2000);
+        for (auto& x : v) x = static_cast<int>(rng() % 1000);
+        const std::vector<int> original = v;
+
+        int budget = 400;
+        auto boom = [&budget](int a, int b) {
+            if (budget-- <= 0) throw std::runtime_error("comparator boom");
+            return a < b;
+        };
+        bool threw = false;
+        try { aces::sort(v.begin(), v.end(), boom); }
+        catch (const std::runtime_error&) { threw = true; }
+
+        check(threw, "sort：比较器抛出的异常传播到调用方");
+        check(std::is_permutation(v.begin(), v.end(), original.begin(), original.end()),
+              "sort：异常后元素集合不变（仍是原数据的排列）");
+    }
+    {
+        std::vector<Record> v(2000);
+        for (int i = 0; i < 2000; ++i) v[i] = Record{static_cast<int>(rng() % 500), i};
+        const std::vector<Record> original = v;
+
+        int budget = 600;
+        auto boom = [&budget](const Record& a, const Record& b) {
+            if (budget-- <= 0) throw std::runtime_error("comparator boom");
+            return a.key < b.key;
+        };
+        bool threw = false;
+        try { aces::stable_sort(v.begin(), v.end(), boom); }
+        catch (const std::runtime_error&) { threw = true; }
+
+        check(threw, "stable_sort：比较器抛出的异常传播到调用方");
+        check(std::is_permutation(v.begin(), v.end(), original.begin(), original.end(),
+                                  [](const Record& a, const Record& b) { return a == b; }),
+              "stable_sort：异常后元素集合不变（仍是原数据的排列）");
+    }
+
+    // ---- 3. 比较器内重入 aces::sort：内层必须回落 std 实现，不得复用外层缓冲 ----
+    // 外层走高有序路径（持有 n=4000 的 thread_local 缓冲），比较器在比较期间
+    // 内层再排一个 6000 元素的近有序数组——若内层复用缓冲，它会被扩容，外层指针随之失效。
+    {
+        std::vector<int> v(4000);
+        std::iota(v.begin(), v.end(), 0);
+        for (int k = 0; k < 40; ++k) std::swap(v[rng() % 4000], v[rng() % 4000]);
+        std::vector<int> expect = v;
+        std::sort(expect.begin(), expect.end());
+
+        std::vector<int> scratch(6000);
+        std::iota(scratch.begin(), scratch.end(), 0);
+        int reentries = 4;
+        auto reentrant = [&](int a, int b) {
+            if (reentries > 0) {
+                --reentries;
+                std::swap(scratch[0], scratch[5999]);   // 让内层真的需要重新排序
+                aces::sort(scratch.begin(), scratch.end());
+            }
+            return a < b;
+        };
+        aces::sort(v.begin(), v.end(), reentrant);
+        check(v == expect, "重入：比较器内再次调用 aces::sort 不影响外层结果");
+        check(std::is_sorted(scratch.begin(), scratch.end()), "重入：内层排序自身结果正确");
+    }
+
+    // ---- 4. 非连续区间（std::deque）：入口回落 std 实现，不产生指针算术 UB ----
+    {
+        std::deque<int> d(3000);
+        for (auto& x : d) x = static_cast<int>(rng() % 1000);
+        std::deque<int> expect = d;
+        std::sort(expect.begin(), expect.end());
+
+        aces::sort(d.begin(), d.end());
+        check(std::equal(d.begin(), d.end(), expect.begin()),
+              "deque（非连续）sort 回落 std::sort 且结果正确");
+    }
+    {
+        std::deque<Record> d(3000);
+        for (int i = 0; i < 3000; ++i) d[i] = Record{static_cast<int>(rng() % 100), i};
+        std::deque<Record> expect = d;
+        std::stable_sort(expect.begin(), expect.end(), cmp_key);
+
+        aces::stable_sort(d.begin(), d.end(), cmp_key);
+        check(std::equal(d.begin(), d.end(), expect.begin(), expect.end()),
+              "deque（非连续）stable_sort 回落 std::stable_sort 且结果稳定");
+
+        std::deque<Record> d2 = d;
+        aces::stable_sort_inplace(d2.begin(), d2.end(), cmp_key);
+        check(std::equal(d2.begin(), d2.end(), expect.begin(), expect.end()),
+              "deque（非连续）stable_sort_inplace 回落 std::stable_sort 且结果稳定");
+    }
+}
+
+// ==================== C++20 ranges / 投影 + std::pmr ====================
+// pmr 部分在 C++17 下即可测试；ranges 重载只在 C++20 下参与编译。
+struct counting_resource : std::pmr::memory_resource {
+    std::size_t allocated = 0;
+    std::size_t deallocated = 0;
+
+    void* do_allocate(std::size_t bytes, std::size_t align) override {
+        allocated += bytes;
+        return std::pmr::new_delete_resource()->allocate(bytes, align);
+    }
+    void do_deallocate(void* p, std::size_t bytes, std::size_t align) override {
+        deallocated += bytes;
+        std::pmr::new_delete_resource()->deallocate(p, bytes, align);
+    }
+    bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override {
+        return this == &other;
+    }
+};
+
+void test_ranges_and_pmr() {
+    std::cout << "ranges / pmr\n";
+    std::mt19937 rng(20261106);
+    auto key_cmp = [](const Record& a, const Record& b) { return a.key < b.key; };
+
+    // pmr：缓冲必须来自调用方给定的资源，结果与 std::stable_sort 逐元素一致
+    {
+        std::vector<Record> orig(3000);
+        for (int i = 0; i < 3000; ++i) orig[i] = Record{static_cast<int>(rng() % 100), i};
+        std::vector<Record> expect = orig;
+        std::stable_sort(expect.begin(), expect.end(), key_cmp);
+
+        counting_resource res;
+        std::vector<Record> got = orig;
+        aces::stable_sort_inplace(got.begin(), got.end(), key_cmp,
+                                  aces::STABLE_INPLACE_BUFFER_BYTES, &res);
+        check(got == expect, "pmr：结果与 std::stable_sort 一致且稳定");
+        check(res.allocated > 0, "pmr：小缓冲确实来自调用方提供的 resource");
+
+        counting_resource res0;
+        std::vector<Record> got0 = orig;
+        aces::stable_sort_inplace(got0.begin(), got0.end(), key_cmp, std::size_t{0}, &res0);
+        check(got0 == expect, "pmr：buffer_bytes = 0 时结果仍正确");
+        check(res0.allocated == 0, "pmr：buffer_bytes = 0 时不向 resource 申请内存");
+
+        std::vector<Record> got2 = orig;
+        aces::stable_sort_inplace(got2.begin(), got2.end(), key_cmp,
+                                  aces::STABLE_INPLACE_BUFFER_BYTES, nullptr);
+        check(got2 == expect, "pmr：mr 为空指针时回落 std::stable_sort 且结果正确");
+    }
+
+#if __cplusplus >= 202002L
+    // ranges + 投影：直接按成员排，不必在比较器里写字段
+    {
+        std::vector<int> a(2000);
+        for (auto& x : a) x = static_cast<int>(rng() % 1000);
+        std::vector<int> e = a;
+        std::sort(e.begin(), e.end());
+        aces::sort(a);
+        check(a == e, "ranges：sort(range) 结果正确");
+
+        std::vector<Record> orig(2000);
+        for (int i = 0; i < 2000; ++i) orig[i] = Record{static_cast<int>(rng() % 50), i};
+        std::vector<Record> expect = orig;
+        std::stable_sort(expect.begin(), expect.end(), key_cmp);
+
+        std::vector<Record> v = orig;
+        aces::stable_sort(v, std::less<>{}, &Record::key);
+        check(v == expect, "ranges：stable_sort(range, comp, proj) 稳定且正确");
+
+        std::vector<Record> v2 = orig;
+        aces::stable_sort_inplace(v2, std::less<>{}, &Record::key);
+        check(v2 == expect, "ranges：stable_sort_inplace(range, comp, proj) 稳定且正确");
+
+        std::vector<int> b(2000);
+        for (auto& x : b) x = static_cast<int>(rng() % 1000);
+        std::vector<int> eb = b;
+        std::sort(eb.begin(), eb.end());
+        aces::stable_sort_inplace(b, std::size_t{0});
+        check(b == eb, "ranges：stable_sort_inplace(range, buffer_bytes) 正确");
+    }
+#endif
+
+    std::cout << "  (ranges 重载" << (__cplusplus >= 202002L ? "已启用)\n" : "未启用：需要 C++20)\n");
+}
+
 } // namespace
 
 int main() {
@@ -542,6 +791,8 @@ int main() {
     test_antiqsort();
     test_selection();
     test_fuzz();
+    test_robustness();
+    test_ranges_and_pmr();
 
     std::cout << "\n共 " << g_checks << " 项检查，失败 " << g_failed << " 项\n";
     if (g_failed == 0) {

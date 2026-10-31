@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.14)
 
 project(ACES
-        VERSION 1.17.0
+        VERSION 1.21.0
         DESCRIPTION "Almost-sorted Optimization Sorting Library (header-only)"
         LANGUAGES CXX)
 
@@ -26,28 +26,53 @@ install(EXPORT ACESTargets
 option(ACES_BUILD_EXAMPLES  "Build ACES examples"   ON)
 option(ACES_BUILD_TESTS     "Build ACES tests"      ON)
 option(ACES_BUILD_BENCHMARK "Build ACES benchmark"  ON)
+option(ACES_WARNINGS        "Build dev targets with strict warnings" ON)
+option(ACES_ENABLE_SANITIZERS "Build with AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
 
 if(MSVC)
     # 源码与执行字符集统一为 UTF-8，保证示例与测试中的中文正常输出
     add_compile_options(/utf-8)
 endif()
 
+# 严格告警只作用于本仓库的开发目标（测试/基准/示例），不通过 INTERFACE 传播给使用者
+set(ACES_DEV_WARNINGS "")
+if(ACES_WARNINGS)
+    if(MSVC)
+        set(ACES_DEV_WARNINGS /W4)
+    else()
+        set(ACES_DEV_WARNINGS -Wall -Wextra -Wpedantic -Wshadow)
+    endif()
+endif()
+
+if(ACES_ENABLE_SANITIZERS)
+    if(NOT MSVC)
+        add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -g)
+        add_link_options(-fsanitize=address,undefined)
+    else()
+        message(WARNING "ACES_ENABLE_SANITIZERS 仅支持 GCC/Clang")
+    endif()
+endif()
+
 if(ACES_BUILD_EXAMPLES)
     add_executable(aces_example examples/basic.cpp)
     target_link_libraries(aces_example PRIVATE ACES::aces)
+    target_compile_options(aces_example PRIVATE ${ACES_DEV_WARNINGS})
 endif()
 
 if(ACES_BUILD_TESTS)
     enable_testing()
     add_executable(aces_tests tests/test_aces.cpp)
     target_link_libraries(aces_tests PRIVATE ACES::aces)
+    target_compile_options(aces_tests PRIVATE ${ACES_DEV_WARNINGS})
     add_test(NAME aces_tests COMMAND aces_tests)
 endif()
 
 if(ACES_BUILD_BENCHMARK)
     add_executable(aces_benchmark benchmark/benchmark.cpp)
     target_link_libraries(aces_benchmark PRIVATE ACES::aces)
+    target_compile_options(aces_benchmark PRIVATE ${ACES_DEV_WARNINGS})
 
     add_executable(aces_adversarial benchmark/adversarial.cpp)
     target_link_libraries(aces_adversarial PRIVATE ACES::aces)
+    target_compile_options(aces_adversarial PRIVATE ${ACES_DEV_WARNINGS})
 endif()

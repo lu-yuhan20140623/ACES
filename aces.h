@@ -1,5 +1,5 @@
 /**
- * ACES v1.20.0 — Almost-sorted Optimization Sorting Library
+ * ACES v1.21.0 — Almost-sorted Optimization Sorting Library
  * Header-only, C++17+, depends only on the standard library.
  *
  * Public API (namespace aces):
@@ -7,10 +7,15 @@
  *   stable_sort(first, last [, comp])     — stable; 整型+默认 less 走 LSD 基数排序，
  *                                           其余走自然 run 归并（ping-pong 缓冲 + galloping）
  *   stable_sort_inplace(first, last [,comp]) — stable, 小缓冲原地归并（可传 0 退回零分配）
+ *                                           另有 std::pmr::memory_resource* 版本（缓冲来自该资源）
  *   partial_sort(first, mid, last [, comp]) — heap-based, unstable
  *   nth_element(first, nth, last [, comp])  — introselect, unstable
  *   release_buffer<T>()                   — free thread-local buffer memory
  *   version()                             — version string
+ *
+ * C++20（__cplusplus >= 202002L）另提供 ranges 重载，支持投影：
+ *   sort(range [, comp] [, proj]) / stable_sort(range [, comp] [, proj]) /
+ *   stable_sort_inplace(range [, comp] [, proj] [, buffer_bytes])
  *
  * sort() routing:
  *   detect_trend sampling ──┬─ 强递减 → reverse，按强递增处理
@@ -34,8 +39,13 @@
  *   显式传 buffer_bytes = 0 时不分配内存，退化为纯旋转版（O(n log²n)）
  *
  * Requirements on value type T:
+ *   - random-access iterators (enforced via static_assert)
  *   - nothrow move constructible and assignable (enforced via static_assert)
- *   - default constructible (for pivot sampling in three_way_partition)
+ *   - sort / nth_element: copy constructible and assignable + default constructible
+ *     (pivot sampling copies elements)
+ *   - stable_sort: default constructible (temporary buffer)
+ *   - contiguous storage. 非连续区间（如 std::deque）或长度超过 INT_MAX，
+ *     以及比较器内重入 aces 调用时，入口自动回落到 std::sort / std::stable_sort。
  *
  * Licensed under MIT.
  */
@@ -49,6 +59,9 @@
 #include <type_traits>
 #include <cstddef>
 #include <cstdint>
+#include <climits>
+#include <memory>
+#include <memory_resource>
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
@@ -56,15 +69,19 @@
 #include <stdexcept>
 #include <functional>
 
+#if __cplusplus >= 202002L
+#include <ranges>
+#endif
+
 #if __cplusplus < 201703L
 #error "aces.h requires C++17 or later"
 #endif
 
 // ==================== Version ====================
 #define ACES_VERSION_MAJOR   1
-#define ACES_VERSION_MINOR   20
+#define ACES_VERSION_MINOR   21
 #define ACES_VERSION_PATCH    0
-#define ACES_VERSION_STRING "1.20.0"
+#define ACES_VERSION_STRING "1.21.0"
 #define ACES_BUILD_DATE      __DATE__
 
 namespace aces {
@@ -104,6 +121,50 @@ T* get_or_alloc_buffer(int n) {
     }
     return buffer.data();
 }
+
+// ==================== 入口契约检查 ====================
+// is_contiguous: 判断 [first, last) 是否为一段连续内存。
+// 连续是内部实现的前提：基数排序与 ping-pong 归并都直接对 &*first 做指针运算。
+// 对 std::deque 这类分段容器返回 false，入口据此回落到 std 实现，
+// 而不是在分段内存上做指针算术（未定义行为）。
+template <typename Iterator>
+bool is_contiguous(Iterator first, Iterator last) {
+    using T = typename std::iterator_traits<Iterator>::value_type;
+    const std::ptrdiff_t n = last - first;
+    if (n <= 1) return true;   // 空区间或单元素不取地址
+    const std::uintptr_t lo = reinterpret_cast<std::uintptr_t>(std::addressof(*first));
+    const std::uintptr_t hi = reinterpret_cast<std::uintptr_t>(std::addressof(*(last - 1)));
+    return (hi - lo) == static_cast<std::uintptr_t>(
+        (n - 1) * static_cast<std::ptrdiff_t>(sizeof(T)));
+}
+
+// 可重入保护：缓冲是 thread_local 的。若用户在比较器里再次调用 aces::sort /
+// aces::stable_sort，内层会复用（甚至扩容）同一块缓冲，使外层持有的指针失效。
+// 入口用 depth 计数记录「本线程是否已在 aces 调用中」，嵌套调用一律回落 std 实现。
+inline int& sort_depth() {
+    thread_local int depth = 0;
+    return depth;
+}
+
+struct sort_depth_guard {
+    sort_depth_guard() noexcept  { ++sort_depth(); }
+    ~sort_depth_guard() noexcept { --sort_depth(); }
+    sort_depth_guard(const sort_depth_guard&) = delete;
+    sort_depth_guard& operator=(const sort_depth_guard&) = delete;
+};
+
+#if __cplusplus >= 202002L
+// ranges 重载把「比较器 + 投影」包装成一个普通二元比较器，供内部实现复用。
+template <typename Compare, typename Proj>
+struct projected_compare {
+    Compare comp;
+    Proj proj;
+    template <typename A, typename B>
+    bool operator()(const A& a, const B& b) {
+        return comp(std::invoke(proj, a), std::invoke(proj, b));
+    }
+};
+#endif
 
 // ==================== 1. Trend detection ====================
 template <typename Iterator, typename Compare>
@@ -1122,6 +1183,40 @@ void stable_sort_inplace_impl(Iterator first, Iterator last, Compare comp,
     inplace_stable_impl(first, last, comp);   // 零分配兜底
 }
 
+// stable_sort_inplace_pmr_impl: 与 stable_sort_inplace_impl 相同的分治，但缓冲来自
+// 调用方给定的 memory_resource（std::pmr::vector 负责构造/析构与异常清理）。
+// 资源分配失败同样退到零分配版本，不把异常抛给调用方。
+template <typename Iterator, typename Compare>
+void stable_sort_inplace_pmr_impl(Iterator first, Iterator last, Compare comp,
+                                  std::size_t buffer_bytes, std::pmr::memory_resource* mr) {
+    int n = (int)(last - first);
+    if (n <= 1) return;
+    if (already_sorted(first, last, comp)) return;
+    if (strictly_descending(first, last, comp)) {
+        std::reverse(first, last);
+        return;
+    }
+    if (n <= STABLE_INSERTION_THRESHOLD) {
+        binary_insertion_sort(first, last, comp);
+        return;
+    }
+
+    using ValueType = typename std::iterator_traits<Iterator>::value_type;
+    const int cap = (int)std::min<std::size_t>(
+        static_cast<std::size_t>(n / 2), buffer_bytes / sizeof(ValueType));
+    if (cap > 0) {
+        try {
+            std::pmr::vector<ValueType> buffer(static_cast<std::size_t>(cap), mr);
+            ValueType* base = &*first;
+            inplace_stable_buffered_impl(base, base + n, buffer.data(), cap, comp);
+            return;
+        } catch (const std::bad_alloc&) {
+        } catch (const std::length_error&) {
+        }
+    }
+    inplace_stable_impl(first, last, comp);
+}
+
 // stable_merge_attempt: 扫描自然 run（短 run 用二分插入补齐）后归并。返回 true 表示已完成。
 //   allow_decline = true  → 先过 run 结构闸门，碎 run 场景返回 false 交给基数排序
 //   allow_decline = false → 没有基数排序可用（非整型/自定义比较器），无条件归并
@@ -1221,13 +1316,34 @@ void stable_sort_impl(Iterator first, Iterator last, Compare comp) {
 // ==================== Public API ====================
 
 // --- sort (unstable) ---
+// 入口先做契约检查，不满足内部实现前提时回落到 std::sort：
+//   1. 区间内 int 装不下（内部一律用 int 计数）；
+//   2. 区间不是连续内存（基数/自然归并直接做指针算术）；
+//   3. 已在 aces 调用中（比较器重入会让 thread_local 缓冲失效）。
 template <typename Iterator, typename Compare>
 void sort(Iterator first, Iterator last, Compare comp) {
     using T = typename std::iterator_traits<Iterator>::value_type;
+    static_assert(std::is_base_of<std::random_access_iterator_tag,
+                      typename std::iterator_traits<Iterator>::iterator_category>::value,
+                  "aces::sort requires random-access iterators");
     static_assert(std::is_nothrow_move_constructible<T>::value,
                   "aces::sort requires nothrow-move-constructible T");
     static_assert(std::is_nothrow_move_assignable<T>::value,
                   "aces::sort requires nothrow-move-assignable T");
+    static_assert(std::is_copy_constructible<T>::value && std::is_copy_assignable<T>::value,
+                  "aces::sort requires copy-constructible and copy-assignable T "
+                  "(pivot sampling copies elements)");
+    static_assert(std::is_default_constructible<T>::value,
+                  "aces::sort requires default-constructible T (pivot sample array)");
+
+    const std::ptrdiff_t n = last - first;
+    if (detail::sort_depth() != 0
+        || n > static_cast<std::ptrdiff_t>(INT_MAX)
+        || (n > 1 && !detail::is_contiguous(first, last))) {
+        std::sort(first, last, comp);
+        return;
+    }
+    detail::sort_depth_guard guard;
     detail::sort_impl(first, last, comp);
 }
 
@@ -1240,10 +1356,24 @@ void sort(Iterator first, Iterator last) {
 template <typename Iterator, typename Compare>
 void stable_sort(Iterator first, Iterator last, Compare comp) {
     using T = typename std::iterator_traits<Iterator>::value_type;
+    static_assert(std::is_base_of<std::random_access_iterator_tag,
+                      typename std::iterator_traits<Iterator>::iterator_category>::value,
+                  "aces::stable_sort requires random-access iterators");
     static_assert(std::is_nothrow_move_constructible<T>::value,
                   "aces::stable_sort requires nothrow-move-constructible T");
     static_assert(std::is_nothrow_move_assignable<T>::value,
                   "aces::stable_sort requires nothrow-move-assignable T");
+    static_assert(std::is_default_constructible<T>::value,
+                  "aces::stable_sort requires default-constructible T (temporary buffer)");
+
+    const std::ptrdiff_t n = last - first;
+    if (detail::sort_depth() != 0
+        || n > static_cast<std::ptrdiff_t>(INT_MAX)
+        || (n > 1 && !detail::is_contiguous(first, last))) {
+        std::stable_sort(first, last, comp);
+        return;
+    }
+    detail::sort_depth_guard guard;
     detail::stable_sort_impl(first, last, comp);
 }
 
@@ -1256,13 +1386,26 @@ void stable_sort(Iterator first, Iterator last) {
 // 默认最多用 STABLE_INPLACE_BUFFER_BYTES（64 KB）的堆缓冲：够装下合并时较小的一侧
 // 就整段归并，否则对半旋转递归，比较与移动回到 O(n log n) 量级。
 // 显式传 buffer_bytes = 0 时完全不分配，退化为纯旋转版（O(n log²n)，额外只有调用栈）。
+// 非连续区间 / 超长区间 / 重入时回落到 std::stable_sort（此时不保证零分配）。
 template <typename Iterator, typename Compare>
 void stable_sort_inplace(Iterator first, Iterator last, Compare comp, std::size_t buffer_bytes) {
     using T = typename std::iterator_traits<Iterator>::value_type;
+    static_assert(std::is_base_of<std::random_access_iterator_tag,
+                      typename std::iterator_traits<Iterator>::iterator_category>::value,
+                  "aces::stable_sort_inplace requires random-access iterators");
     static_assert(std::is_nothrow_move_constructible<T>::value,
                   "aces::stable_sort_inplace requires nothrow-move-constructible T");
     static_assert(std::is_nothrow_move_assignable<T>::value,
                   "aces::stable_sort_inplace requires nothrow-move-assignable T");
+
+    const std::ptrdiff_t n = last - first;
+    if (detail::sort_depth() != 0
+        || n > static_cast<std::ptrdiff_t>(INT_MAX)
+        || (n > 1 && !detail::is_contiguous(first, last))) {
+        std::stable_sort(first, last, comp);
+        return;
+    }
+    detail::sort_depth_guard guard;
     detail::stable_sort_inplace_impl(first, last, comp, buffer_bytes);
 }
 
@@ -1284,14 +1427,54 @@ void stable_sort_inplace(Iterator first, Iterator last) {
     aces::stable_sort_inplace(first, last, std::less<>{}, STABLE_INPLACE_BUFFER_BYTES);
 }
 
+// std::pmr 重载：小缓冲从调用方给出的 memory_resource 分配，上限仍是 buffer_bytes。
+// 传 mr = nullptr、区间不连续 / 超长 / 重入时回落 std::stable_sort（此时资源不被使用）。
+template <typename Iterator, typename Compare>
+void stable_sort_inplace(Iterator first, Iterator last, Compare comp,
+                         std::size_t buffer_bytes, std::pmr::memory_resource* mr) {
+    using T = typename std::iterator_traits<Iterator>::value_type;
+    static_assert(std::is_base_of<std::random_access_iterator_tag,
+                      typename std::iterator_traits<Iterator>::iterator_category>::value,
+                  "aces::stable_sort_inplace requires random-access iterators");
+    static_assert(std::is_nothrow_move_constructible<T>::value,
+                  "aces::stable_sort_inplace requires nothrow-move-constructible T");
+    static_assert(std::is_nothrow_move_assignable<T>::value,
+                  "aces::stable_sort_inplace requires nothrow-move-assignable T");
+
+    const std::ptrdiff_t n = last - first;
+    if (mr == nullptr
+        || detail::sort_depth() != 0
+        || n > static_cast<std::ptrdiff_t>(INT_MAX)
+        || (n > 1 && !detail::is_contiguous(first, last))) {
+        std::stable_sort(first, last, comp);
+        return;
+    }
+    detail::sort_depth_guard guard;
+    detail::stable_sort_inplace_pmr_impl(first, last, comp, buffer_bytes, mr);
+}
+
+template <typename Iterator>
+void stable_sort_inplace(Iterator first, Iterator last, std::size_t buffer_bytes,
+                         std::pmr::memory_resource* mr) {
+    aces::stable_sort_inplace(first, last, std::less<>{}, buffer_bytes, mr);
+}
+
 // --- partial_sort (unstable, heap-based) ---
 template <typename Iterator, typename Compare>
 void partial_sort(Iterator first, Iterator middle, Iterator last, Compare comp) {
     using T = typename std::iterator_traits<Iterator>::value_type;
+    static_assert(std::is_base_of<std::random_access_iterator_tag,
+                      typename std::iterator_traits<Iterator>::iterator_category>::value,
+                  "aces::partial_sort requires random-access iterators");
     static_assert(std::is_nothrow_move_constructible<T>::value,
                   "aces::partial_sort requires nothrow-move-constructible T");
     static_assert(std::is_nothrow_move_assignable<T>::value,
                   "aces::partial_sort requires nothrow-move-assignable T");
+
+    if (last - first > static_cast<std::ptrdiff_t>(INT_MAX)) {
+        std::partial_sort(first, middle, last, comp);
+        return;
+    }
     detail::partial_sort_impl(first, middle, last, comp);
 }
 
@@ -1304,10 +1487,23 @@ void partial_sort(Iterator first, Iterator middle, Iterator last) {
 template <typename Iterator, typename Compare>
 void nth_element(Iterator first, Iterator nth, Iterator last, Compare comp) {
     using T = typename std::iterator_traits<Iterator>::value_type;
+    static_assert(std::is_base_of<std::random_access_iterator_tag,
+                      typename std::iterator_traits<Iterator>::iterator_category>::value,
+                  "aces::nth_element requires random-access iterators");
     static_assert(std::is_nothrow_move_constructible<T>::value,
                   "aces::nth_element requires nothrow-move-constructible T");
     static_assert(std::is_nothrow_move_assignable<T>::value,
                   "aces::nth_element requires nothrow-move-assignable T");
+    static_assert(std::is_copy_constructible<T>::value && std::is_copy_assignable<T>::value,
+                  "aces::nth_element requires copy-constructible and copy-assignable T "
+                  "(pivot sampling copies elements)");
+    static_assert(std::is_default_constructible<T>::value,
+                  "aces::nth_element requires default-constructible T (pivot sample array)");
+
+    if (last - first > static_cast<std::ptrdiff_t>(INT_MAX)) {
+        std::nth_element(first, nth, last, comp);
+        return;
+    }
     detail::nth_element_impl(first, nth, last, comp);
 }
 
@@ -1315,6 +1511,53 @@ template <typename Iterator>
 void nth_element(Iterator first, Iterator nth, Iterator last) {
     aces::nth_element(first, nth, last, std::less<>{});
 }
+
+#if __cplusplus >= 202002L
+// ==================== C++20 ranges 重载（支持投影） ====================
+// 语义与迭代器版本完全一致；投影把「参与比较的键」从元素里取出来，
+// 不必在比较器里手写 &T::field。仅覆盖全排序接口，partial_sort / nth_element
+// 仍需显式传入 middle / nth 迭代器，请直接用迭代器版本。
+template <std::ranges::random_access_range Range, typename Compare = std::less<>,
+          typename Proj = std::identity>
+void sort(Range&& range, Compare comp = {}, Proj proj = {}) {
+    aces::sort(std::ranges::begin(range), std::ranges::end(range),
+               detail::projected_compare<Compare, Proj>{comp, proj});
+}
+
+template <std::ranges::random_access_range Range, typename Compare = std::less<>,
+          typename Proj = std::identity>
+void stable_sort(Range&& range, Compare comp = {}, Proj proj = {}) {
+    aces::stable_sort(std::ranges::begin(range), std::ranges::end(range),
+                      detail::projected_compare<Compare, Proj>{comp, proj});
+}
+
+template <std::ranges::random_access_range Range>
+void stable_sort_inplace(Range&& range) {
+    aces::stable_sort_inplace(std::ranges::begin(range), std::ranges::end(range));
+}
+
+template <std::ranges::random_access_range Range>
+void stable_sort_inplace(Range&& range, std::size_t buffer_bytes) {
+    aces::stable_sort_inplace(std::ranges::begin(range), std::ranges::end(range), buffer_bytes);
+}
+
+// requires 子句把「第二个参数是缓冲字节数」的情形留给上面的重载，避免歧义
+template <std::ranges::random_access_range Range, typename Compare,
+          typename Proj = std::identity>
+    requires (!std::is_convertible_v<Compare, std::size_t>)
+void stable_sort_inplace(Range&& range, Compare comp, Proj proj = {}) {
+    aces::stable_sort_inplace(std::ranges::begin(range), std::ranges::end(range),
+                              detail::projected_compare<Compare, Proj>{comp, proj});
+}
+
+template <std::ranges::random_access_range Range, typename Compare,
+          typename Proj = std::identity>
+void stable_sort_inplace(Range&& range, Compare comp, Proj proj, std::size_t buffer_bytes) {
+    aces::stable_sort_inplace(std::ranges::begin(range), std::ranges::end(range),
+                              detail::projected_compare<Compare, Proj>{comp, proj},
+                              buffer_bytes);
+}
+#endif  // __cplusplus >= 202002L
 
 // --- release_buffer ---
 template <typename T>

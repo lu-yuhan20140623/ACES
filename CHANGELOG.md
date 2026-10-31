@@ -2,6 +2,34 @@
 
 本项目遵循语义化版本：主版本号用于不兼容的接口变更，次版本号用于新增功能与性能改进，修订号用于缺陷修复以及测试、基准、文档等不改变库行为的改动。
 
+## 1.21.0
+
+### 工业级加固：入口契约、可重入、异常与 CI
+
+这一版不改排序算法，只把「能不能放心交给别人用」的边界补齐。
+
+**入口回落（不再依赖隐含前提）。** 内部实现一直假定「区间连续、长度装得下 `int`」。超限或不连续时以前是未定义行为；现在入口先做检查，以下三种情况直接转交 `std::sort` / `std::stable_sort`：
+
+- 区间长度超过 `INT_MAX`（内部一律用 `int` 计数）
+- 相邻元素地址不连续（`std::deque` 这类分段容器）——基数排序与 ping-pong 归并会对 `&*first` 做指针算术
+- 比较器内重入 aces 调用：缓冲是 `thread_local` 的，内层复用/扩容会让外层持有的指针失效。入口用线程内的 depth 计数识别，嵌套调用一律走 std 实现；guard 是 RAII 的，比较器抛异常时 depth 也能正确复原
+
+**类型契约写进 `static_assert`。** 除原有的 nothrow-move，新增：随机访问迭代器；`sort` / `nth_element` 的拷贝构造、拷贝赋值与默认构造（pivot 采样）；`stable_sort` 的默认构造（临时缓冲）。报错信息直接说明缺哪一项，不再是 `vector::resize` 里几百行的模板错误。
+
+**异常语义明确。** 缓冲分配失败不传播给调用方（`sort` 退到原地 pdqsort，`stable_sort` 退到小缓冲、再退到零分配）；用户比较器抛异常则原样传播，元素集合不变，不提供元素级强异常保证。测试新增 `operator new` 失败注入（`g_fail_allocs`，可设为一直失败）与抛出比较器用例。
+
+**测试从 942 项增至 957 项**，新增 `test_robustness`：分配失败（三个入口各一组）、抛出比较器（异常传播 + `is_permutation` 校验）、比较器内重入（外层结果不被内层缓冲复用破坏）、`std::deque` 非连续区间回落。
+
+**CI 与构建。** 新增 `.github/workflows/ci.yml`：Linux 上 GCC/Clang × C++17/C++20 四组，外加 Clang ASan+UBSan 一组（`ASAN_OPTIONS=detect_leaks=0`，因为 thread_local 缓冲是有意保留的）。`CMakeLists.txt` 新增 `ACES_WARNINGS`（默认开，只作用于本仓库开发目标，不通过 INTERFACE 传播给使用者）与 `ACES_ENABLE_SANITIZERS`（默认关）；`project()` 的版本此前停留在 1.17.0，一并修正为 1.21.0。测试文件里全局替换 new/delete 触发的 42 条 `-Wmismatched-new-delete` 误报已局部关闭，`-Wall -Wextra -Wpedantic -Wshadow` 下零告警。
+
+### 新增 C++20 ranges 重载（支持投影）与 `std::pmr`
+
+`__cplusplus >= 202002L` 时新增 `sort(range [, comp] [, proj])`、`stable_sort(range [, comp] [, proj])` 与 `stable_sort_inplace(range [, comp] [, proj] [, buffer_bytes])`。投影参数通过 `std::invoke` 调用，因此成员指针（`&Record::key`）、成员函数与普通可调用体都能直接用；实现上只是把「比较器 + 投影」包成一个二元比较器后转发给原有迭代器版本，不引入新算法路径。约束用 `std::ranges::random_access_range`，与迭代器重载不会产生重载歧义。`partial_sort` / `nth_element` 需要额外传 `mid` / `nth`，不提供 ranges 版本。
+
+`stable_sort_inplace` 增加 `std::pmr::memory_resource*` 重载（`comp`、`buffer_bytes`、`mr`）：小缓冲改由 `std::pmr::vector<T>` 从给定资源分配，构造、析构与异常清理都交给标准库；`buffer_bytes = 0` 时不向资源申请任何内存，`mr = nullptr`、区间不连续或重入时回落 `std::stable_sort`。资源分配失败仍不会传播给调用方，直接退到零分配版本。
+
+测试新增 `test_ranges_and_pmr`：pmr 用计数 resource 断言「缓冲确实来自给定资源」且 `buffer_bytes = 0` 时申请量为 0；ranges 部分在 C++20 下验证 `sort(range)` 与 `stable_sort(range, comp, proj)` 的结果和稳定性。C++17 下 962 项、C++20 下 966 项检查全部通过，两种标准下均零告警。
+
 ## 1.20.0
 
 ### 稳定排序：非基数路径按需启用 galloping

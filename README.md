@@ -12,7 +12,7 @@ Header-only 排序库，面向**近有序 / 结构化**数据优化，同时在�
 - `stable_sort_inplace` 提供同语义版本：默认只用一块 ≤ 64 KB 的小缓冲，传 `0` 可完全零分配
 - 另提供 `partial_sort` / `nth_element`
 
-当前版本 **1.20.0**，变更见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本 **1.21.0**，变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
@@ -75,12 +75,33 @@ target_link_libraries(your_target PRIVATE ACES::aces)
 | `aces::sort(first, last [, comp])` | 不稳定 | 形态识别 + 归并/快排 | 主接口，近有序数据显著加速 |
 | `aces::stable_sort(first, last [, comp])` | **稳定** | 基数排序 / 自然 run 归并 | 整型键走 LSD 基数排序，其余走归并；相等元素保持原有相对顺序 |
 | `aces::stable_sort_inplace(first, last [, comp [, buffer_bytes]])` | **稳定** | 小缓冲自适应归并 | 默认最多 64 KB 堆缓冲，缓冲不足时旋转递归；传 `buffer_bytes = 0` 则完全不分配（O(n log²n)，额外只有调用栈） |
+| `aces::stable_sort_inplace(first, last, comp, buffer_bytes, mr)` | **稳定** | 同上，缓冲来自 `std::pmr::memory_resource*` | 自定义内存池；`buffer_bytes = 0` 时不向资源申请；`mr = nullptr` 回落 `std::stable_sort` |
 | `aces::partial_sort(first, mid, last [, comp])` | 不稳定 | 堆 | `[first, mid)` 存放前 k 小且有序 |
 | `aces::nth_element(first, nth, last [, comp])` | 不稳定 | introselect | `nth` 位置存放第 n 小元素 |
 | `aces::release_buffer<T>()` | — | — | 释放该线程为该类型缓存的临时缓冲 |
 | `aces::version()` | — | — | 返回版本号字符串 |
 
 所有接口均提供带 `comp` 与不带 `comp`（默认 `std::less<>`）两个重载。
+
+**C++20 下另有 ranges 重载（支持投影）**，语义与迭代器版本完全一致：
+
+```cpp
+std::vector<Record> v = ...;
+aces::sort(v);                                     // 参数是 range，不再写 begin/end
+aces::stable_sort(v, std::less<>{}, &Record::key); // 投影：直接按成员比较
+aces::stable_sort_inplace(v, std::less<>{}, &Record::key);
+aces::stable_sort_inplace(v, std::size_t{0});      // range + 缓冲预算
+```
+
+投影参数接受成员指针、成员函数或任意可调用体（内部用 `std::invoke`）。`partial_sort` / `nth_element` 因为要额外传 `mid` / `nth`，没有 ranges 重载。
+
+**`std::pmr`**：`stable_sort_inplace` 的小缓冲可以从你提供的 `memory_resource` 分配，便于接内存池或统计：
+
+```cpp
+std::pmr::monotonic_buffer_resource pool;
+aces::stable_sort_inplace(v.begin(), v.end(), comp,
+                          aces::STABLE_INPLACE_BUFFER_BYTES, &pool);
+```
 
 ---
 
@@ -361,10 +382,12 @@ stable_sort，N=4e6（同类型对照用 timsort，两次运行，1.19.1）：
 ACES/
 ├── aces.h                  # 库本体，单头文件
 ├── CMakeLists.txt          # 可选：CMake 引入 / 构建示例与测试
+├── .github/workflows/
+│   └── ci.yml              # Linux GCC/Clang × C++17/20 + ASan/UBSan
 ├── examples/
 │   └── basic.cpp           # 用法示例
 ├── tests/
-│   └── test_aces.cpp       # 断言式正确性测试 + 随机模糊测试
+│   └── test_aces.cpp       # 断言式正确性测试 + 随机模糊 + 鲁棒性（分配失败/异常/重入）
 ├── benchmark/
 │   ├── benchmark.cpp       # 对比基准（4 个排序接口 + 值类型/比较器 + antiqsort）
 │   ├── reference_sorts.h   # 参考实现：pdqsort / timsort / naive_qsort（仅基准用）
@@ -387,6 +410,15 @@ ctest --test-dir build --output-on-failure   # 运行测试
 ```
 
 可关闭不需要的目标：`-DACES_BUILD_EXAMPLES=OFF -DACES_BUILD_TESTS=OFF -DACES_BUILD_BENCHMARK=OFF`。
+
+默认给测试/基准/示例开严格告警（`-Wall -Wextra -Wpedantic -Wshadow`，MSVC 为 `/W4`），可用 `-DACES_WARNINGS=OFF` 关闭；告警选项只作用于本仓库的开发目标，不会传播给链接 `ACES::aces` 的使用者。GCC/Clang 下可额外开 `-DACES_ENABLE_SANITIZERS=ON` 构建 ASan+UBSan 版本：
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Debug -DACES_ENABLE_SANITIZERS=ON -DACES_BUILD_BENCHMARK=OFF
+cmake --build build -j && ctest --test-dir build --output-on-failure
+```
+
+仓库自带 `.github/workflows/ci.yml`：Linux 上 GCC/Clang × C++17/C++20 四组构建与测试，外加一组 Clang ASan+UBSan。
 
 ### 直接编译（不依赖 CMake）
 
@@ -427,13 +459,27 @@ g++ benchmark/adversarial.cpp -I. -o adv -std=c++17 -O2 && ./adv
 **值类型要求**（编译期强制）：
 
 ```cpp
+static_assert(std::is_base_of_v<std::random_access_iterator_tag, IteratorCategory>);
 static_assert(std::is_nothrow_move_constructible_v<T>);
 static_assert(std::is_nothrow_move_assignable_v<T>);
+// sort / nth_element 另有：
+static_assert(std::is_copy_constructible_v<T> && std::is_copy_assignable_v<T>);
+static_assert(std::is_default_constructible_v<T>);
+// stable_sort 另有：
+static_assert(std::is_default_constructible_v<T>);
 ```
 
-移动操作必须 `noexcept`。这与 STL 排序的既有契约一致（`std::sort` 同样假定 `swap` 不抛异常）。
+移动操作必须 `noexcept`（与 STL 排序的既有契约一致）。`three_way_partition` 的 pivot 采样要拷贝元素并把 9 个样本存进一个 `T samples[9]` 数组，因此 `sort` / `nth_element` 还要求可拷贝构造、可拷贝赋值与可默认构造；`stable_sort` 的临时缓冲是 `std::vector<T>`，要求可默认构造。`stable_sort_inplace` 只在「默认小缓冲路径」需要默认构造，传 `buffer_bytes = 0` 时不对缓冲区做任何构造。
 
-**异常安全**：临时缓冲分配失败（`std::bad_alloc` / `std::length_error`）不会崩溃。`sort` 静默降级到原地 pdqsort；`stable_sort` 降级到 `stable_sort_inplace`（先尝试 64 KB 小缓冲，仍失败则走零分配版本；`std::stable_sort` 在内存耗尽时同样无法分配，因此不再回落到它）。
+**入口回落**：内部实现以「连续内存 + `int` 计数」为前提。以下三种情况入口自动转交 `std::sort` / `std::stable_sort`，行为与 STL 一致：
+
+- 相邻元素地址不连续（如 `std::deque`）——基数排序与 ping-pong 归并直接对 `&*first` 做指针算术，不能用于分段内存
+- 区间长度超过 `INT_MAX`
+- 比较器内重入 `aces` 调用（内层若复用 `thread_local` 缓冲会让外层持有的指针失效）
+
+因此 `stable_sort_inplace` 的「零分配」承诺只适用于满足上述前提的常规调用；回落路径由 std 实现管理内存。不要在比较器里调用 `aces::release_buffer<T>()`：那会主动释放外层正在使用的缓冲。
+
+**异常安全**：临时缓冲分配失败（`std::bad_alloc` / `std::length_error`）不会传播给调用方，库会静默降级——`sort` 退到原地 pdqsort；`stable_sort` 退到 `stable_sort_inplace`（先尝试 64 KB 小缓冲，再退到零分配版本）；`stable_sort_inplace` 直接退到零分配版本。用户比较器抛出的异常则原样传播，此时元素集合不变（只是顺序未知），不提供元素级强异常保证。
 
 **内存**：`sort` / `stable_sort` 需要 O(n) 的线程局部临时缓冲，只增不缩。排过超大数组后如需回收内存：
 
@@ -467,7 +513,7 @@ aces::release_buffer<int>();
 
 **Q：我的自定义类型要满足什么条件？**
 
-移动构造与移动赋值必须 `noexcept`，否则编译期报错。若是大对象（如含 `std::string` 的结构体），额外移动开销可能变大，可考虑先排序索引。
+移动构造与移动赋值必须 `noexcept`，否则编译期报错。用 `sort` / `nth_element` 时还要求可拷贝构造、可拷贝赋值与可默认构造（pivot 采样要拷贝元素）；`stable_sort` 要求可默认构造（临时缓冲）。若类型只可移动、不可拷贝，请改用 `std::sort`，或只调用 `stable_sort_inplace(..., 0)`（零分配路径不需要默认构造）。若是大对象（如含 `std::string` 的结构体），额外移动开销可能变大，可考虑先排序索引。
 
 **Q：数据完全随机，用它有意义吗？**
 
