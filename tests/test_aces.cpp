@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <new>
 #include <numeric>
 #include <random>
 #include <string>
@@ -25,6 +26,26 @@
 #if defined(_WIN32)
     #include <windows.h>
 #endif
+
+// ==================== 堆分配计数（用于断言原地接口零分配） ====================
+// 替换全局 operator new：只计数，仍转交 malloc。operator delete 必须一并替换，
+// 保证分配与释放走同一套底层实现。
+static std::size_t g_alloc_count = 0;
+
+void* operator new(std::size_t size) {
+    ++g_alloc_count;
+    if (void* p = std::malloc(size ? size : 1)) return p;
+    throw std::bad_alloc();
+}
+void* operator new[](std::size_t size) {
+    ++g_alloc_count;
+    if (void* p = std::malloc(size ? size : 1)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -308,6 +329,157 @@ void test_types_and_comparators() {
     }
 }
 
+// ==================== 原地稳定排序（stable_sort_inplace） ====================
+// 语义与 stable_sort 相同（稳定、结果与 std::stable_sort 逐元素一致）。
+// 默认允许一块上限 64 KB 的堆缓冲（比较/移动 O(n log n)）；
+// 显式传 buffer_bytes = 0 时全程零堆分配（纯旋转版，O(n log²n)）。
+void test_stable_inplace() {
+    std::cout << "原地稳定排序\n";
+
+    // 边界规模：0/1/2 与分治阈值（16）附近
+    for (int n : {0, 1, 2, 3, 8, 16, 17, 33, 64, 65, 100, 1000, 5000}) {
+        std::mt19937 rng(20261030u + static_cast<unsigned>(n));
+        std::vector<int> v(n);
+        for (auto& x : v) x = static_cast<int>(rng() % 1000);
+        std::vector<int> expect = v;
+        std::sort(expect.begin(), expect.end());
+        std::vector<int> got = v;
+        aces::stable_sort_inplace(got.begin(), got.end());
+        check(got == expect, "stable_sort_inplace 结果与 std::sort 一致 (n=" + std::to_string(n) + ")");
+    }
+
+    // 稳定性：同键元素的载荷必须保持原相对顺序；逐元素结果须与 std::stable_sort 完全相同
+    auto comp_key = [](const Record& a, const Record& b) { return a.key < b.key; };
+    const char* mode_name[] = {"随机", "已升序", "完全逆序", "成簇重复(4 值)",
+                               "pipe organ", "近有序(2%交换)"};
+    for (int mode = 0; mode < 6; ++mode) {
+        const int n = 3000;
+        std::mt19937 rng(20261031u + static_cast<unsigned>(mode));
+        std::vector<Record> v(n);
+        for (int i = 0; i < n; ++i) {
+            int key = 0;
+            switch (mode) {
+                case 0: key = static_cast<int>(rng() % 1000); break;
+                case 1: key = i; break;
+                case 2: key = n - i; break;
+                case 3: key = static_cast<int>(rng() % 4); break;
+                case 4: key = (i < n / 2) ? i : (n - 1 - i); break;
+                default: key = i; break;
+            }
+            v[i] = Record{key, i};
+        }
+        if (mode == 5) {
+            for (int k = 0; k < n / 50; ++k) std::swap(v[rng() % n], v[rng() % n]);
+        }
+
+        std::vector<Record> expect = v;
+        std::stable_sort(expect.begin(), expect.end(), comp_key);
+        std::vector<Record> got = v;
+        aces::stable_sort_inplace(got.begin(), got.end(), comp_key);
+        check(got == expect, std::string("stable_sort_inplace 稳定且与 std::stable_sort 一致（") +
+                                 mode_name[mode] + "）");
+    }
+
+    // 自定义比较器（降序）：稳定性同样要保持
+    {
+        std::mt19937 rng(20261101);
+        std::vector<Record> v(2000);
+        for (int i = 0; i < 2000; ++i) v[i] = Record{static_cast<int>(rng() % 50), i};
+        auto desc = [](const Record& a, const Record& b) { return a.key > b.key; };
+        std::vector<Record> expect = v;
+        std::stable_sort(expect.begin(), expect.end(), desc);
+        aces::stable_sort_inplace(v.begin(), v.end(), desc);
+        check(v == expect, "stable_sort_inplace 自定义比较器（降序）稳定且结果正确");
+    }
+
+    // 非整型值类型（走不到基数排序，纯比较路径）
+    {
+        std::vector<std::string> s;
+        for (int i = 0; i < 600; ++i) {
+            s.push_back(std::string(1 + i % 3, static_cast<char>('a' + i % 5)));
+        }
+        std::vector<std::string> expect = s;
+        std::stable_sort(expect.begin(), expect.end());
+        aces::stable_sort_inplace(s.begin(), s.end());
+        check(s == expect, "stable_sort_inplace 处理 std::string 结果正确");
+    }
+
+    // 零堆分配：显式传 buffer_bytes = 0，整个调用期间不得出现任何 operator new
+    {
+        std::mt19937 rng(777);
+        std::vector<int> v(4000);
+        for (auto& x : v) x = static_cast<int>(rng() % 1000);
+        std::size_t before = g_alloc_count;
+        aces::stable_sort_inplace(v.begin(), v.end(), std::size_t{0});
+        std::size_t after = g_alloc_count;
+        check(after == before, "buffer_bytes = 0 时全程零堆分配（int, n=4000）");
+        check(std::is_sorted(v.begin(), v.end()), "零分配情形下结果有序");
+    }
+    {
+        std::vector<Record> v(4000);
+        for (int i = 0; i < 4000; ++i) v[i] = Record{static_cast<int>((i * 7919) % 4000), i};
+        std::size_t before = g_alloc_count;
+        aces::stable_sort_inplace(v.begin(), v.end(), comp_key, 0);
+        std::size_t after = g_alloc_count;
+        check(after == before, "buffer_bytes = 0 时全程零堆分配（Record, n=4000）");
+        bool ok = true;
+        for (int i = 1; i < 4000; ++i) {
+            if (v[i - 1].key > v[i].key) ok = false;
+            if (v[i - 1].key == v[i].key && v[i - 1].payload > v[i].payload) ok = false;
+        }
+        check(ok, "零分配情形下结果有序且稳定");
+    }
+
+    // 默认路径只允许申请这一块小缓冲：额外分配次数不超过 1
+    {
+        std::mt19937 rng(778);
+        std::vector<int> v(4000);
+        for (auto& x : v) x = static_cast<int>(rng() % 1000);
+        std::size_t before = g_alloc_count;
+        aces::stable_sort_inplace(v.begin(), v.end());
+        std::size_t after = g_alloc_count;
+        check(after - before <= 1, "默认路径最多只申请一块小缓冲（n=4000）");
+        check(std::is_sorted(v.begin(), v.end()), "默认路径结果有序");
+    }
+
+    // 极小预算（16 字节 ⇒ 4 个 int）也要正确且稳定
+    for (std::size_t bytes : {std::size_t{0}, std::size_t{16}, std::size_t{256},
+                              aces::STABLE_INPLACE_BUFFER_BYTES}) {
+        std::mt19937 rng(20261103u + static_cast<unsigned>(bytes));
+        std::vector<Record> v(3000);
+        for (int i = 0; i < 3000; ++i) v[i] = Record{static_cast<int>(rng() % 30), i};
+        std::vector<Record> expect = v;
+        std::stable_sort(expect.begin(), expect.end(), comp_key);
+        std::vector<Record> got = v;
+        aces::stable_sort_inplace(got.begin(), got.end(), comp_key, bytes);
+        check(got == expect, "不同缓冲预算下稳定且与 std::stable_sort 一致 (bytes=" +
+                                 std::to_string(bytes) + ")");
+    }
+
+    // 随机模糊：多种形态、多种规模
+    std::mt19937 frng(20261102);
+    for (int iter = 0; iter < 120; ++iter) {
+        int n = static_cast<int>(frng() % 2000);
+        int mode = static_cast<int>(frng() % 5);
+        std::vector<int> v(n);
+        switch (mode) {
+            case 0: for (auto& x : v) x = static_cast<int>(frng() % 100000); break;
+            case 1: std::iota(v.begin(), v.end(), 0);
+                    for (int k = 0; k < n / 50; ++k) std::swap(v[frng() % n], v[frng() % n]);
+                    break;
+            case 2: for (auto& x : v) x = static_cast<int>(frng() % 8); break;
+            case 3: std::iota(v.rbegin(), v.rend(), 0); break;
+            default: for (int i = 0; i < n; ++i) v[i] = (i < n / 2) ? i : (n - 1 - i); break;
+        }
+        std::vector<int> expect = v;
+        std::sort(expect.begin(), expect.end());
+        std::vector<int> got = v;
+        aces::stable_sort_inplace(got.begin(), got.end());
+        check(got == expect, "stable_sort_inplace 模糊测试与 std::sort 一致 (iter=" +
+                                 std::to_string(iter) + ", mode=" + std::to_string(mode) + ")");
+    }
+}
+
 // 与 std::sort 结果逐元素比对，覆盖大量随机形态
 void test_fuzz() {
     std::cout << "随机模糊测试\n";
@@ -364,6 +536,7 @@ int main() {
 
     test_edges();
     test_stability();
+    test_stable_inplace();
     test_stable_radix();
     test_types_and_comparators();
     test_antiqsort();

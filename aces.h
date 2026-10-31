@@ -1,11 +1,12 @@
 /**
- * ACES v1.19.1 — Almost-sorted Optimization Sorting Library
+ * ACES v1.20.0 — Almost-sorted Optimization Sorting Library
  * Header-only, C++17+, depends only on the standard library.
  *
  * Public API (namespace aces):
  *   sort(first, last [, comp])            — unstable, optimized for nearly-sorted data
  *   stable_sort(first, last [, comp])     — stable; 整型+默认 less 走 LSD 基数排序，
  *                                           其余走自然 run 归并（ping-pong 缓冲 + galloping）
+ *   stable_sort_inplace(first, last [,comp]) — stable, 小缓冲原地归并（可传 0 退回零分配）
  *   partial_sort(first, mid, last [, comp]) — heap-based, unstable
  *   nth_element(first, nth, last [, comp])  — introselect, unstable
  *   release_buffer<T>()                   — free thread-local buffer memory
@@ -24,7 +25,13 @@
  * stable_sort() routing:
  *   已升序 → 返回 ｜ 严格递减 → reverse
  *   整型 + 默认 less：规模 ≤ 65536 或数据无结构（随机/重复密集/锯齿）→ LSD 基数排序
- *   其余（大数组且有结构 / 自定义比较器 / 非整型）→ 自底向上归并 + ping-pong
+ *   其余（大数组且有结构 / 自定义比较器 / 非整型）→ 自然 run 归并 + ping-pong
+ *   galloping 只在这一趟数据「有结构」时启用（逆序占比低或 run 数少）
+ *   O(n) 缓冲分配失败 → stable_sort_inplace（小缓冲，仍失败则零分配）兜底
+ *
+ * stable_sort_inplace():
+ *   默认最多 64 KB 小缓冲：任一侧能整段装进缓冲就线性归并，否则对半旋转递归；
+ *   显式传 buffer_bytes = 0 时不分配内存，退化为纯旋转版（O(n log²n)）
  *
  * Requirements on value type T:
  *   - nothrow move constructible and assignable (enforced via static_assert)
@@ -55,9 +62,9 @@
 
 // ==================== Version ====================
 #define ACES_VERSION_MAJOR   1
-#define ACES_VERSION_MINOR   19
-#define ACES_VERSION_PATCH    1
-#define ACES_VERSION_STRING "1.19.1"
+#define ACES_VERSION_MINOR   20
+#define ACES_VERSION_PATCH    0
+#define ACES_VERSION_STRING "1.20.0"
 #define ACES_BUILD_DATE      __DATE__
 
 namespace aces {
@@ -67,6 +74,7 @@ inline constexpr int INSERTION_SORT_THRESHOLD   = 24;
 inline constexpr int STABLE_INSERTION_THRESHOLD  = 16;
 inline constexpr int STABLE_RADIX_MIN_N          = 1024;
 inline constexpr int STABLE_RADIX_SMALL_N        = 65536;
+inline constexpr std::size_t STABLE_INPLACE_BUFFER_BYTES = 64 * 1024;
 inline constexpr int MAX_STACK_DEPTH             = 128;
 inline constexpr int BAD_PARTITION_LIMIT         = 3;
 inline constexpr int NINETHER_THRESHOLD          = 128;
@@ -154,6 +162,32 @@ void insertion_sort_with_sentinel(Iterator first, Iterator last, Compare comp) {
 
     for (auto i = first + 2; i != last; ++i) {
         unguarded_linear_insert(i, comp);
+    }
+}
+
+// insertion_sort_bounded: 带左端边界检查的插入排序（区间最左块使用）
+template <typename Iterator, typename Compare>
+void insertion_sort_bounded(Iterator first, Iterator last, Compare comp) {
+    if (last - first <= 1) return;
+    for (auto cur = first + 1; cur != last; ++cur) {
+        auto sift = cur, sift_1 = cur - 1;
+        if (comp(*sift, *sift_1)) {
+            auto tmp = std::move(*sift);
+            do { *sift-- = std::move(*sift_1); }
+            while (sift != first && comp(tmp, *--sift_1));
+            *sift = std::move(tmp);
+        }
+    }
+}
+
+// unguarded_insertion_sort: 无哨兵插入排序。
+// 前提：first 左侧紧邻处存在一个不大于区间内所有元素的哨兵。pdqsort 的划分保证：
+// 右侧区间的左邻是 pivot，左侧区间的左邻继承父区间的哨兵，故只有最左块需要边界检查。
+template <typename Iterator, typename Compare>
+void unguarded_insertion_sort(Iterator first, Iterator last, Compare comp) {
+    if (last - first <= 1) return;
+    for (auto cur = first + 1; cur != last; ++cur) {
+        unguarded_linear_insert(cur, comp);
     }
 }
 
@@ -394,59 +428,77 @@ std::pair<Iterator, bool> partition_two_way(Iterator begin, Iterator end, Compar
     return {pivot_pos, already_partitioned};
 }
 
+// 控制流采用「小的递归、大的循环」（尾递归消除）：递归只走较小的一侧，
+// 深度不超过 log2(n)，无需显式栈；最左块用带边界插入，其余块用无哨兵插入。
 template <typename Iterator, typename Compare>
-void pdqsort_two_way(Iterator first, Iterator last, Compare comp) {
-    struct Frame {
-        Iterator first, last;
-        int bad_allowed;
-    };
-    int depth_limit = 0;
-    for (auto t = last - first; t > 0; t >>= 1) ++depth_limit;
-
-    Frame stack[MAX_STACK_DEPTH];
-    int top = 0;
-    stack[top++] = {first, last, depth_limit};
-
-    while (top > 0) {
-        Frame frame = stack[--top];
-        Iterator f = frame.first, l = frame.last;
-        int bad = frame.bad_allowed;
-        int n = l - f;
-
+void pdqsort_two_way_loop(Iterator begin, Iterator end, Compare comp,
+                          int bad_allowed, bool leftmost) {
+    while (true) {
+        int n = (int)(end - begin);
         if (n <= INSERTION_SORT_THRESHOLD) {
-            insertion_sort_with_sentinel(f, l, comp);
-            continue;
-        }
-        if (bad == 0 || top >= MAX_STACK_DEPTH - 2) {
-            heap_sort(f, l, comp);
-            continue;
+            if (leftmost) insertion_sort_bounded(begin, end, comp);
+            else          unguarded_insertion_sort(begin, end, comp);
+            return;
         }
 
         int s2 = n / 2;
         if (n >= NINETHER_THRESHOLD) {
-            sort3_iter(f, f + s2 / 2, f + s2, comp);
-            sort3_iter(f + s2 + 1, f + s2 + (n - s2) / 2, l - 1, comp);
-            sort3_iter(f + s2, f + s2 / 2, f + s2 + (n - s2) / 2, comp);
-            std::iter_swap(f, f + s2);
+            sort3_iter(begin, begin + s2 / 2, begin + s2, comp);
+            sort3_iter(begin + s2 + 1, begin + s2 + (n - s2) / 2, end - 1, comp);
+            sort3_iter(begin + s2, begin + s2 / 2, begin + s2 + (n - s2) / 2, comp);
+            std::iter_swap(begin, begin + s2);
         } else {
-            sort3_iter(f + s2, f, l - 1, comp);
+            sort3_iter(begin + s2, begin, end - 1, comp);
         }
 
-        auto [pivot_pos, already_partitioned] = partition_two_way(f, l, comp);
-        int left_size = pivot_pos - f;
-        int right_size = l - (pivot_pos + 1);
+        auto [pivot_pos, already_partitioned] = partition_two_way(begin, end, comp);
+        int left_size = (int)(pivot_pos - begin);
+        int right_size = (int)(end - (pivot_pos + 1));
 
         if (already_partitioned
-            && partial_insertion_sort(f, pivot_pos, comp)
-            && partial_insertion_sort(pivot_pos + 1, l, comp)) {
-            continue;
+            && partial_insertion_sort(begin, pivot_pos, comp)
+            && partial_insertion_sort(pivot_pos + 1, end, comp)) {
+            return;
         }
 
-        if (left_size < n / 8 || right_size < n / 8) --bad;
+        if (left_size < n / 8 || right_size < n / 8) {
+            if (--bad_allowed == 0) {
+                heap_sort(begin, end, comp);
+                return;
+            }
+            // 坏划分后打乱采样位置，避免下次仍取到同样差的 pivot
+            if (left_size >= INSERTION_SORT_THRESHOLD) {
+                std::iter_swap(begin, begin + left_size / 4);
+                std::iter_swap(pivot_pos - 1, pivot_pos - left_size / 6);
+                if (left_size > NINETHER_THRESHOLD)
+                    std::iter_swap(begin + 1, begin + left_size / 10);
+            }
+            if (right_size >= INSERTION_SORT_THRESHOLD) {
+                std::iter_swap(pivot_pos + 1, pivot_pos + 1 + right_size / 4);
+                std::iter_swap(end - 1, end - 1 - right_size / 6);
+                if (right_size > NINETHER_THRESHOLD)
+                    std::iter_swap(end - 2, end - 2 - right_size / 10);
+            }
+        }
 
-        if (left_size > 1)  stack[top++] = {f, pivot_pos, bad};
-        if (right_size > 1) stack[top++] = {pivot_pos + 1, l, bad};
+        if (left_size < right_size) {
+            pdqsort_two_way_loop(begin, pivot_pos, comp, bad_allowed, leftmost);
+            begin = pivot_pos + 1;
+            leftmost = false;
+        } else {
+            pdqsort_two_way_loop(pivot_pos + 1, end, comp, bad_allowed, false);
+            end = pivot_pos;
+        }
     }
+}
+
+template <typename Iterator, typename Compare>
+void pdqsort_two_way(Iterator first, Iterator last, Compare comp) {
+    int n = (int)(last - first);
+    if (n <= 1) return;
+    int bad_allowed = 0;
+    for (int t = n; t > 0; t >>= 1) ++bad_allowed;
+    pdqsort_two_way_loop(first, last, comp, bad_allowed, true);
 }
 
 // ==================== 6c. 重复密度采样 ====================
@@ -644,13 +696,26 @@ inline constexpr int MERGE_MIN_GALLOP = 7;
 
 template <typename ValueType, typename Compare>
 void merge_run(ValueType* first, ValueType* mid, ValueType* last,
-               ValueType* dest, Compare comp) {
+               ValueType* dest, bool gallop, Compare comp) {
     if (!comp(*mid, *(mid - 1))) {          // 左块最大 <= 右块最小，整体已就序
         std::move(first, last, dest);
         return;
     }
     ValueType* left  = first;
     ValueType* right = mid;
+
+    const int len1 = (int)(mid - first);
+    const int len2 = (int)(last - mid);
+    if (!gallop && len1 <= 3 * len2 && len2 <= 3 * len1) {
+        while (left != mid && right != last) {
+            if (!comp(*right, *left)) *dest++ = std::move(*left++);   // 相等先取左，保稳定
+            else                      *dest++ = std::move(*right++);
+        }
+        if (left  != mid)  std::move(left,  mid,  dest);
+        if (right != last) std::move(right, last, dest);
+        return;
+    }
+
     int left_wins  = 0;
     int right_wins = 0;
 
@@ -723,7 +788,7 @@ void detect_stable_runs(ValueType* base, int n, std::vector<int>& run_ends, Comp
 // stable_merge_runs: 相邻 run 两两归并，方向在 base / buffer 之间交替（每轮 2n 访存）
 template <typename ValueType, typename Compare>
 void stable_merge_runs(ValueType* base, int n, ValueType* buffer,
-                       std::vector<int>& run_ends, Compare comp) {
+                       std::vector<int>& run_ends, bool gallop, Compare comp) {
     ValueType* src = base;
     ValueType* dst = buffer;
     bool in_place = true;
@@ -738,7 +803,7 @@ void stable_merge_runs(ValueType* base, int n, ValueType* buffer,
             int mid   = run_ends[k];
             int end   = (k + 1 < run_ends.size()) ? run_ends[k + 1] : n;
             if (mid >= end) std::move(src + start, src + end, dst + start);   // 奇数尾块
-            else            merge_run(src + start, src + mid, src + end, dst + start, comp);
+            else            merge_run(src + start, src + mid, src + end, dst + start, gallop, comp);
             next.push_back(end);
         }
         run_ends.swap(next);
@@ -893,6 +958,170 @@ bool run_structure_gate(ValueType* base, int n, int max_runs, Compare comp) {
     return true;
 }
 
+// ==================== 11d. In-place stable merge sort ====================
+//
+// 两种运行方式，语义相同：
+//   · 小缓冲（默认）：从 thread_local 缓冲取至多 STABLE_INPLACE_BUFFER_BYTES 字节交给
+//     merge_adaptive。合并时任一侧能整段装进缓冲就直接归并，否则从较长一侧切半、在另
+//     一侧二分、旋转后递归——旋转只发生在「两侧都超过缓冲」的上层，比较与移动回到
+//     O(n log n) 量级（纯旋转版是 O(n log²n)）。
+//   · 零分配（缓冲申请失败或显式传 0）：纯旋转的递归原地归并，额外空间只有调用栈。
+// 稳定性：旋转版的切分点用 lower_bound（右半）/ upper_bound（左半），相等元素留在原侧；
+// 缓冲归并在相等时先取左段（正向）或先取右段（反向）——两种方式都保持原有相对顺序。
+
+// merge_adaptive: 稳定归并 [first,mid) 与 [mid,last)。
+// buffer 可容纳 buffer_elems 个元素。任一侧长度不超过它时整段搬入缓冲、一次线性归并；
+// 否则从较长一侧切半，在另一侧二分出切分点，旋转后递归到两个更小的同类问题。
+template <typename T, typename Compare>
+void merge_adaptive(T* first, T* mid, T* last, T* buffer, int buffer_elems, Compare comp) {
+    if (first == mid || mid == last) return;
+    if (!comp(*mid, *(mid - 1))) return;   // 两段已整体就位，直接返回
+
+    const int len1 = (int)(mid - first);
+    const int len2 = (int)(last - mid);
+
+    if (len1 <= len2 && len1 <= buffer_elems) {
+        // 左段搬进缓冲，正向归并；相等时先取左段 ⇒ 稳定
+        std::move(first, mid, buffer);
+        T* src1 = buffer;
+        T* end1 = buffer + len1;
+        T* src2 = mid;
+        T* out  = first;
+        while (src1 != end1 && src2 != last) {
+            if (!comp(*src2, *src1)) *out++ = std::move(*src1++);
+            else                     *out++ = std::move(*src2++);
+        }
+        if (src1 != end1) std::move(src1, end1, out);
+        return;
+    }
+    if (len2 <= buffer_elems) {
+        // 右段搬进缓冲，反向归并；相等时先取右段 ⇒ 稳定
+        std::move(mid, last, buffer);
+        T* src1 = mid;             // 左段尾后
+        T* src2 = buffer + len2;   // 缓冲尾后
+        T* out  = last;
+        while (src1 != first && src2 != buffer) {
+            if (comp(*(src2 - 1), *(src1 - 1))) { --src1; *--out = std::move(*src1); }
+            else                                { --src2; *--out = std::move(*src2); }
+        }
+        if (src2 != buffer) std::move(buffer, src2, out - (src2 - buffer));
+        return;                    // 左段剩余的元素本就在原位
+    }
+
+    if (len1 > len2) {
+        T* first_cut  = first + len1 / 2;
+        // 右半中第一个不小于 *first_cut 的位置：相等的右半元素排在左半之后 ⇒ 稳定
+        T* second_cut = std::lower_bound(mid, last, *first_cut, comp);
+        T* new_mid = std::rotate(first_cut, mid, second_cut);
+        merge_adaptive(first, first_cut, new_mid, buffer, buffer_elems, comp);
+        merge_adaptive(new_mid, second_cut, last, buffer, buffer_elems, comp);
+    } else {
+        T* second_cut = mid + len2 / 2;
+        // 左半中第一个大于 *second_cut 的位置：相等的左半元素排在右半之前 ⇒ 稳定
+        T* first_cut  = std::upper_bound(first, mid, *second_cut, comp);
+        T* new_mid = std::rotate(first_cut, mid, second_cut);
+        merge_adaptive(first, first_cut, new_mid, buffer, buffer_elems, comp);
+        merge_adaptive(new_mid, second_cut, last, buffer, buffer_elems, comp);
+    }
+}
+
+// inplace_merge_no_buffer: 零分配的原地稳定归并 [first,mid) 与 [mid,last)
+template <typename Iterator, typename Compare>
+void inplace_merge_no_buffer(Iterator first, Iterator mid, Iterator last, Compare comp) {
+    if (first == mid || mid == last) return;
+    if (!comp(*mid, *(mid - 1))) return;   // 两段已整体就位，直接返回
+
+    int len1 = (int)(mid - first);
+    int len2 = (int)(last - mid);
+    if (len1 + len2 == 2) {
+        if (comp(*mid, *first)) std::iter_swap(first, mid);
+        return;
+    }
+
+    // 从较长的一侧切半，再在另一侧二分出对应的切分点：两段旋转后，各自的
+    // 「前半」与对方的「前半」构成两个规模减半的同类子问题。
+    Iterator first_cut  = first;
+    Iterator second_cut = mid;
+    int len11 = 0, len22 = 0;
+    if (len1 > len2) {
+        len11 = len1 / 2;
+        first_cut += len11;
+        // 右半中第一个不小于 *first_cut 的位置：相等的右半元素排在左半之后 ⇒ 稳定
+        second_cut = std::lower_bound(mid, last, *first_cut, comp);
+        len22 = (int)(second_cut - mid);
+    } else {
+        len22 = len2 / 2;
+        second_cut += len22;
+        // 左半中第一个大于 *second_cut 的位置：相等的左半元素排在右半之前 ⇒ 稳定
+        first_cut = std::upper_bound(first, mid, *second_cut, comp);
+        len11 = (int)(first_cut - first);
+    }
+
+    Iterator new_mid = std::rotate(first_cut, mid, second_cut);
+    inplace_merge_no_buffer(first, first_cut, new_mid, comp);
+    inplace_merge_no_buffer(new_mid, second_cut, last, comp);
+}
+
+template <typename Iterator, typename Compare>
+void inplace_stable_impl(Iterator first, Iterator last, Compare comp) {
+    int n = (int)(last - first);
+    if (n <= STABLE_INSERTION_THRESHOLD) {
+        binary_insertion_sort(first, last, comp);   // 稳定插入排序，不分配
+        return;
+    }
+    Iterator mid = first + n / 2;
+    inplace_stable_impl(first, mid, comp);
+    inplace_stable_impl(mid, last, comp);
+    inplace_merge_no_buffer(first, mid, last, comp);
+}
+
+// inplace_stable_buffered_impl: 同样的分治，合并交给 merge_adaptive（有块小缓冲）
+template <typename T, typename Compare>
+void inplace_stable_buffered_impl(T* first, T* last, T* buffer, int buffer_elems, Compare comp) {
+    int n = (int)(last - first);
+    if (n <= STABLE_INSERTION_THRESHOLD) {
+        binary_insertion_sort(first, last, comp);
+        return;
+    }
+    T* mid = first + n / 2;
+    inplace_stable_buffered_impl(first, mid, buffer, buffer_elems, comp);
+    inplace_stable_buffered_impl(mid, last, buffer, buffer_elems, comp);
+    merge_adaptive(first, mid, last, buffer, buffer_elems, comp);
+}
+
+// stable_sort_inplace_impl: 与前缀相同的两条快路径（已升序 / 严格递减），
+// 之后优先用「至多 buffer_bytes 字节」的小缓冲归并；缓冲拿不到（分配失败或预算为 0）
+// 就退回纯旋转的零分配版本。严格递减整体 reverse 不影响稳定性（此时无相等元素）。
+template <typename Iterator, typename Compare>
+void stable_sort_inplace_impl(Iterator first, Iterator last, Compare comp,
+                              std::size_t buffer_bytes = STABLE_INPLACE_BUFFER_BYTES) {
+    int n = (int)(last - first);
+    if (n <= 1) return;
+    if (already_sorted(first, last, comp)) return;
+    if (strictly_descending(first, last, comp)) {
+        std::reverse(first, last);
+        return;
+    }
+    if (n <= STABLE_INSERTION_THRESHOLD) {
+        binary_insertion_sort(first, last, comp);
+        return;
+    }
+
+    using ValueType = typename std::iterator_traits<Iterator>::value_type;
+    // 缓冲只需覆盖「合并时较小的一侧」，上限取 n/2 与字节预算的较小值，再大也用不到
+    const int cap = (int)std::min<std::size_t>(
+        static_cast<std::size_t>(n / 2), buffer_bytes / sizeof(ValueType));
+    if (cap > 0) {
+        ValueType* buffer = get_or_alloc_buffer<ValueType>(cap);
+        if (buffer) {
+            ValueType* base = &*first;
+            inplace_stable_buffered_impl(base, base + n, buffer, cap, comp);
+            return;
+        }
+    }
+    inplace_stable_impl(first, last, comp);   // 零分配兜底
+}
+
 // stable_merge_attempt: 扫描自然 run（短 run 用二分插入补齐）后归并。返回 true 表示已完成。
 //   allow_decline = true  → 先过 run 结构闸门，碎 run 场景返回 false 交给基数排序
 //   allow_decline = false → 没有基数排序可用（非整型/自定义比较器），无条件归并
@@ -902,20 +1131,33 @@ bool stable_merge_attempt(ValueType* base, int n, ValueType* buffer,
                           Compare comp, bool allow_decline) {
     if (allow_decline && !run_structure_gate(base, n, n / 32, comp)) return false;
 
+    // galloping 用二分整段搬运同侧连续元素，对结构化数据（近有序、长 run、成簇相等值）
+    // 收益很大；但随机数据里连续取自同一侧的情况罕见，逐元素的计数只是纯开销。
+    // 两个廉价信号决定这趟归并是否启用：
+    //   1. 逆序相邻对占比 —— 近有序 / 锯齿（成簇相等值）明显偏低，随机与均匀重复≈0.5；
+    //   2. run 数 —— 长 run（pipe organ 及其扰动）会给出极少的 run，而随机数据
+    //     经短 run 补齐后约为 n/16。
+    // 采样必须在 detect_stable_runs 之前做：它会把每个短块就地排好，之后再采样
+    // 几乎全落在块内，逆序比例恒接近 0，闸门就失去意义了。
+    bool gallop = sampled_descent_ratio(base, n, comp) < 0.30;
+
     std::vector<int> run_ends;
     try {
         run_ends.reserve(n / STABLE_INSERTION_THRESHOLD + 2);
         detect_stable_runs(base, n, run_ends, comp);
     } catch (const std::bad_alloc&) {
-        if (!allow_decline) std::stable_sort(base, base + n, comp);
+        if (!allow_decline) stable_sort_inplace_impl(base, base + n, comp);
         return !allow_decline;
     } catch (const std::length_error&) {
-        if (!allow_decline) std::stable_sort(base, base + n, comp);
+        if (!allow_decline) stable_sort_inplace_impl(base, base + n, comp);
         return !allow_decline;
     }
 
     if (run_ends.size() <= 1) return true;   // 单 run = 已有序
-    stable_merge_runs(base, n, buffer, run_ends, comp);
+
+    if (!gallop && (int)run_ends.size() <= n / 24) gallop = true;   // 长 run ⇒ 值得 galloping
+
+    stable_merge_runs(base, n, buffer, run_ends, gallop, comp);
     return true;
 }
 
@@ -949,7 +1191,7 @@ void stable_sort_impl(Iterator first, Iterator last, Compare comp) {
 
     ValueType* buffer = get_or_alloc_buffer<ValueType>(n);
     if (!buffer) {
-        std::stable_sort(first, last, comp);  // bad_alloc fallback
+        stable_sort_inplace_impl(first, last, comp);  // 分配失败 → 小缓冲/零分配的原地稳定排序
         return;
     }
 
@@ -1008,6 +1250,38 @@ void stable_sort(Iterator first, Iterator last, Compare comp) {
 template <typename Iterator>
 void stable_sort(Iterator first, Iterator last) {
     aces::stable_sort(first, last, std::less<>{});
+}
+
+// --- stable_sort_inplace (stable, 小缓冲原地归并) ---
+// 默认最多用 STABLE_INPLACE_BUFFER_BYTES（64 KB）的堆缓冲：够装下合并时较小的一侧
+// 就整段归并，否则对半旋转递归，比较与移动回到 O(n log n) 量级。
+// 显式传 buffer_bytes = 0 时完全不分配，退化为纯旋转版（O(n log²n)，额外只有调用栈）。
+template <typename Iterator, typename Compare>
+void stable_sort_inplace(Iterator first, Iterator last, Compare comp, std::size_t buffer_bytes) {
+    using T = typename std::iterator_traits<Iterator>::value_type;
+    static_assert(std::is_nothrow_move_constructible<T>::value,
+                  "aces::stable_sort_inplace requires nothrow-move-constructible T");
+    static_assert(std::is_nothrow_move_assignable<T>::value,
+                  "aces::stable_sort_inplace requires nothrow-move-assignable T");
+    detail::stable_sort_inplace_impl(first, last, comp, buffer_bytes);
+}
+
+template <typename Iterator, typename Compare,
+          typename = std::enable_if_t<std::is_invocable_r_v<
+              bool, Compare&, const typename std::iterator_traits<Iterator>::value_type&,
+              const typename std::iterator_traits<Iterator>::value_type&>>>
+void stable_sort_inplace(Iterator first, Iterator last, Compare comp) {
+    aces::stable_sort_inplace(first, last, comp, STABLE_INPLACE_BUFFER_BYTES);
+}
+
+template <typename Iterator>
+void stable_sort_inplace(Iterator first, Iterator last, std::size_t buffer_bytes) {
+    aces::stable_sort_inplace(first, last, std::less<>{}, buffer_bytes);
+}
+
+template <typename Iterator>
+void stable_sort_inplace(Iterator first, Iterator last) {
+    aces::stable_sort_inplace(first, last, std::less<>{}, STABLE_INPLACE_BUFFER_BYTES);
 }
 
 // --- partial_sort (unstable, heap-based) ---

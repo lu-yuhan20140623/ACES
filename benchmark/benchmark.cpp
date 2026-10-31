@@ -574,6 +574,36 @@ int main(int argc, char** argv) {
         }
         printf("\n");
 
+        // ==================== 2b. stable_sort_inplace：小缓冲原地稳定排序 ====================
+        // 默认只用一块 ≤ 64 KB 的缓冲，缓冲装不下较小的一侧时对半旋转递归。
+        // 对照组 std::stable_sort 会申请 O(n) 缓冲，因此这里反映「少用内存」的代价。
+        printf("[stable_sort_inplace] 原地稳定排序（默认 64 KB 小缓冲）—— ACES / std::stable_sort\n");
+        printf("%-22s %11s %11s %9s\n", "TestCase", "ACES", "std", "vs std");
+        printf("---------------------------------------------------------------\n");
+
+        {
+            // 原地版仍需额外移动，大规模缩减重复次数
+            int ip_runs = (n > 1000000) ? 1 : runs;
+            int ip_warmup = (n > 1000000) ? 0 : 1;
+
+            for (DataType type : test_cases) {
+                auto data = generate_data(type, n, rng);
+
+                auto f_ip  = [](std::vector<int>& v) { aces::stable_sort_inplace(v.begin(), v.end()); };
+                auto f_std = [](std::vector<int>& v) { std::stable_sort(v.begin(), v.end()); };
+
+                verify(data, f_ip,  CheckSorted, "ACES stable_sort_inplace");
+                verify(data, f_std, CheckSorted, "std::stable_sort");
+
+                double t_ip  = measure_us(data, f_ip,  ip_runs, ip_warmup);
+                double t_std = measure_us(data, f_std, runs, warmup);
+
+                printf("%-22s %11.1f %11.1f %8.2fx\n",
+                       get_type_name(type), t_ip, t_std, t_std / t_ip);
+            }
+        }
+        printf("\n");
+
         // ==================== 3. partial_sort：前 k 小 ====================
         printf("[partial_sort] 取出前 %d 小并排序 —— ACES / std::partial_sort\n", k);
         printf("%-22s %11s %11s %9s\n", "TestCase", "ACES", "std", "vs std");
