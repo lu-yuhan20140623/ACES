@@ -28,6 +28,17 @@
 
 #if defined(_WIN32)
     #include <windows.h>
+    #include <conio.h>
+#endif
+
+// 发行版编译（-DACES_PAUSE_ON_EXIT）：双击运行时等一次按键再退出
+#if defined(_WIN32) && defined(ACES_PAUSE_ON_EXIT)
+static void wait_before_exit() {
+    std::cout << "\n按任意键退出..." << std::flush;
+    _getch();
+}
+#else
+static void wait_before_exit() {}
 #endif
 
 // ==================== 堆分配计数（用于断言原地接口零分配） ====================
@@ -797,8 +808,9 @@ int main() {
     std::cout << "\n共 " << g_checks << " 项检查，失败 " << g_failed << " 项\n";
     if (g_failed == 0) {
         std::cout << "=== 全部通过 ===\n";
-        return 0;
+    } else {
+        std::cout << "=== 存在失败 ===\n";
     }
-    std::cout << "=== 存在失败 ===\n";
-    return 1;
+    wait_before_exit();
+    return g_failed == 0 ? 0 : 1;
 }

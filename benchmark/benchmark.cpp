@@ -18,6 +18,7 @@
 // ==================== 平台兼容与防优化宏 ====================
 #ifdef _WIN32
     #include <windows.h>
+    #include <conio.h>
 #endif
 
 #if defined(_MSC_VER)
@@ -481,6 +482,18 @@ void bench_antiqsort() {
     printf("\n");
 }
 
+// 发行版编译（-DACES_PAUSE_ON_EXIT）：在资源管理器里双击运行时窗口会立即关闭，
+// 这里等待一次按键再退出。常规构建不定义该宏，行为不变。
+#if defined(_WIN32) && defined(ACES_PAUSE_ON_EXIT)
+static void wait_before_exit() {
+    printf("\n按任意键退出...");
+    fflush(stdout);
+    _getch();
+}
+#else
+static void wait_before_exit() {}
+#endif
+
 int main(int argc, char** argv) {
     #ifdef _WIN32
         SetConsoleOutputCP(65001);
@@ -677,5 +690,6 @@ int main(int argc, char** argv) {
     bench_types(100000);
     bench_antiqsort();
 
+    wait_before_exit();
     return 0;
 }

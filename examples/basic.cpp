@@ -17,6 +17,17 @@
 
 #if defined(_WIN32)
     #include <windows.h>
+    #include <conio.h>
+#endif
+
+// 发行版编译（-DACES_PAUSE_ON_EXIT）：双击运行时等一次按键再退出
+#if defined(_WIN32) && defined(ACES_PAUSE_ON_EXIT)
+static void wait_before_exit() {
+    std::cout << "\n按任意键退出..." << std::flush;
+    _getch();
+}
+#else
+static void wait_before_exit() {}
 #endif
 
 template <typename T>
@@ -73,5 +84,6 @@ int main() {
     aces::release_buffer<int>();
 
     std::cout << "\nACES version " << aces::version() << '\n';
+    wait_before_exit();
     return 0;
 }
