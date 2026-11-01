@@ -12,7 +12,7 @@ Header-only 排序库，面向**近有序 / 结构化**数据优化，同时在�
 - `stable_sort_inplace` 提供同语义版本：默认只用一块 ≤ 64 KB 的小缓冲，传 `0` 可完全零分配
 - 另提供 `partial_sort` / `nth_element`
 
-当前版本 **1.21.0**，变更见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本 **1.21.1**，变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 

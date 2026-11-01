@@ -80,15 +80,34 @@ bool CheckNthElement(std::vector<int>& arr, int nth, const std::vector<int>& ref
 }
 
 // ---------- 计时 ----------
-// 单次操作耗时下限目标：低于该值时串行执行多份独立拷贝并取平均，
-// 避免短操作落进时钟分辨率/调度抖动里被读成 0.0（小规模常见）。
+// 单次操作耗时下限目标：低于该值时把计时单元拉长为「多份互不相干的拷贝」，
+// 避免短操作落进时钟分辨率里被读成 0（小规模常见）。
+// 虚拟化环境里 steady_clock 的底层计数器可能不同步：偶发读到 0（时钟没前进）
+// 或明显偏小的假值。因此每个批次采 runs 个样本，先丢弃非正值，再丢弃低于
+// 中位数 1/4 的离群值，最后取剩余样本的最小值。
 constexpr double MIN_MEASURE_US = 2000.0;
-constexpr size_t MAX_COPIES     = 64;
 constexpr size_t COPY_BUDGET    = 64u << 20;   // 多份拷贝的总内存上限（64MB）
+constexpr size_t MAX_COPIES     = 1u << 14;    // 计时单元最多包含的拷贝份数
 
-// 返回微秒。拷贝发生在计时区间之外，仅测量算法本身；取 runs 次中的最快值。
+// 采样结果的稳健最小值；所有样本都不可信时返回 0
+inline double robust_min(std::vector<double>& samples) {
+    std::vector<double> valid;
+    valid.reserve(samples.size());
+    for (double v : samples) if (v > 0.0) valid.push_back(v);
+    if (valid.empty()) return 0.0;
+    std::sort(valid.begin(), valid.end());
+    const double median = valid[valid.size() / 2];
+    size_t i = 0;
+    while (i + 1 < valid.size() && valid[i] * 4.0 < median) ++i;
+    return valid[i];
+}
+
+// 返回微秒。拷贝发生在计时区间之外，仅测量算法本身。
+// 计时单元由 copies 份互不相同的拷贝组成：份数随「单份耗时太短」自动放大，
+// 上限由内存预算决定。测不出来时返回 0（打印层显示为 "-"）。
 template <typename T, typename BenchFunc>
-double measure_us(const std::vector<T>& original, BenchFunc func, int runs, int warmup) {
+double measure_us(const std::vector<T>& original, BenchFunc func, int runs, int warmup,
+                  size_t copy_budget = COPY_BUDGET) {
     // 预热
     {
         std::vector<T> arr = original;
@@ -98,43 +117,58 @@ double measure_us(const std::vector<T>& original, BenchFunc func, int runs, int 
         }
     }
 
-    // 第一遍：单份测量
-    double single = 1e18;
-    for (int i = 0; i < runs; ++i) {
-        std::vector<T> arr = original;         // 拷贝不计入
-        auto start = Clock::now();
-        func(arr);
-        DoNotOptimize(arr.data());             // O(1) 屏障，防止排序被整体优化掉
-        auto end = Clock::now();
-        double us = std::chrono::duration<double, std::micro>(end - start).count();
-        if (us < single) single = us;
-    }
-    if (single >= MIN_MEASURE_US) return single;
+    const int sample_count = std::max(runs, 1);
+    const size_t elem_bytes = sizeof(T) > 0 ? sizeof(T) : 1;
+    const size_t n = std::max<size_t>(original.size(), 1);
+    const size_t max_copies = std::min(MAX_COPIES,
+        std::max<size_t>(1, copy_budget / (elem_bytes * n)));
 
-    // 第二遍：单份过短，串行多份后取平均
-    size_t copies = (single > 0.0)
-                  ? (size_t)std::min<double>(MAX_COPIES, std::ceil(MIN_MEASURE_US / single))
-                  : MAX_COPIES;
-    if (copies < 2) copies = 2;
-
-    // 大元素（如 std::string）拷贝量大，按内存预算再收紧一次
-    size_t elem_bytes = sizeof(T) > 0 ? sizeof(T) : 1;
-    size_t budget_copies = std::max<size_t>(2, COPY_BUDGET / (elem_bytes * std::max<size_t>(original.size(), 1)));
-    copies = std::min(copies, budget_copies);
-
-    double best = 1e18;
-    for (int i = 0; i < runs; ++i) {
-        std::vector<std::vector<T>> pool(copies, original);   // 拷贝在计时之外
-        auto start = Clock::now();
-        for (auto& v : pool) {
-            func(v);
-            DoNotOptimize(v.data());
+    size_t copies = 1;
+    for (;;) {
+        std::vector<double> samples;
+        samples.reserve((size_t)sample_count);
+        for (int i = 0; i < sample_count; ++i) {
+            // 每次采样都用一批全新的未排序拷贝：复用会退化成「对已排好的数据再排一遍」
+            std::vector<std::vector<T>> pool(copies, original);   // 拷贝在计时之外
+            auto start = Clock::now();
+            for (auto& v : pool) {
+                func(v);
+                DoNotOptimize(v.data());       // O(1) 屏障，防止排序被整体优化掉
+            }
+            auto end = Clock::now();
+            samples.push_back(
+                std::chrono::duration<double, std::micro>(end - start).count() / (double)copies);
         }
-        auto end = Clock::now();
-        double us = std::chrono::duration<double, std::micro>(end - start).count() / (double)copies;
-        if (us < best) best = us;
+
+        const double per_copy = robust_min(samples);
+        if (per_copy <= 0.0) {
+            // 时钟完全没前进：靠更多拷贝把计时单元撑长；到上限只能放弃
+            if (copies >= max_copies) return 0.0;
+            copies = std::min(max_copies, copies * 4);
+            continue;
+        }
+        if (per_copy * (double)copies >= MIN_MEASURE_US || copies >= max_copies) return per_copy;
+
+        // 按当前读数直接算出达标所需份数，省去逐级放大
+        const double need = std::ceil(MIN_MEASURE_US / per_copy);
+        copies = std::min(max_copies, std::max(copies * 2, (size_t)need));
     }
-    return best;
+}
+
+// ---------- 打印 ----------
+// 0 表示该环境测不出来：数值与比值都显示 "-"，避免出现 0.0 / inf / nan
+inline std::string us_text(double us) {
+    if (us <= 0.0) return "-";
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "%.1f", us);
+    return buf;
+}
+
+inline std::string ratio_text(double num, double den) {
+    if (num <= 0.0 || den <= 0.0) return "-";
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "%.2fx", num / den);
+    return buf;
 }
 
 // 正确性校验放在计时之外单独执行一次，避免 O(n) 校验污染计时结果
@@ -158,53 +192,13 @@ void verify_typed(const std::vector<T>& original, Func func, Check check, const 
 }
 
 // ---------- 任意值类型的计时（用于「类型与比较器」分组） ----------
-// 与 measure_us 同一套方法：拷贝在计时之外、取最快值、短耗时串行多份取平均。
-// 唯一差别是多一道内存上限：值类型可能是 std::string，64 份拷贝会吃掉大量内存，
-// 因此按 COPY_BUDGET_BYTES 反推允许的最大份数。
-constexpr size_t COPY_BUDGET_BYTES = size_t(32) << 20;
+// 与 measure_us 同一套方法，只是单份拷贝更贵（可能是 std::string），
+// 因此用更小的总内存预算反推允许的最大份数。
+constexpr size_t TYPED_COPY_BUDGET_BYTES = size_t(32) << 20;
 
 template <typename T, typename BenchFunc>
 double measure_typed_us(const std::vector<T>& original, BenchFunc func, int runs, int warmup) {
-    {
-        std::vector<T> arr = original;
-        for (int i = 0; i < warmup; ++i) {
-            arr = original;
-            func(arr);
-        }
-    }
-
-    double single = 1e18;
-    for (int i = 0; i < runs; ++i) {
-        std::vector<T> arr = original;
-        auto start = Clock::now();
-        func(arr);
-        DoNotOptimize(arr.data());
-        auto end = Clock::now();
-        double us = std::chrono::duration<double, std::micro>(end - start).count();
-        if (us < single) single = us;
-    }
-    if (single >= MIN_MEASURE_US) return single;
-
-    size_t by_time = (single > 0.0)
-                   ? (size_t)std::min<double>(MAX_COPIES, std::ceil(MIN_MEASURE_US / single))
-                   : MAX_COPIES;
-    size_t per_copy = original.size() * sizeof(T);
-    size_t by_mem = (per_copy > 0) ? std::max<size_t>(2, COPY_BUDGET_BYTES / per_copy) : MAX_COPIES;
-    size_t copies = std::max<size_t>(2, std::min(by_time, by_mem));
-
-    double best = 1e18;
-    for (int i = 0; i < runs; ++i) {
-        std::vector<std::vector<T>> pool(copies, original);
-        auto start = Clock::now();
-        for (auto& v : pool) {
-            func(v);
-            DoNotOptimize(v.data());
-        }
-        auto end = Clock::now();
-        double us = std::chrono::duration<double, std::micro>(end - start).count() / (double)copies;
-        if (us < best) best = us;
-    }
-    return best;
+    return measure_us(original, func, runs, warmup, TYPED_COPY_BUDGET_BYTES);
 }
 
 // ==================== 类型与比较器：被测组合 ====================
@@ -359,13 +353,22 @@ void run_type_combo(const char* label,
         auto f_std_s  = [comp](std::vector<T>& v) { std::stable_sort(v.begin(), v.end(), comp); };
 
         // Record 的同键元素可区分，能直接校验稳定性；其它类型只校验有序
+        // （Record 分支不比较 comp，显式 (void)comp 让捕获在两种实例化下都算作被使用）
         auto check_sort = [comp](const std::vector<T>& v) {
-            if constexpr (std::is_same<T, Record>::value) return CheckRecordByKey(v);
-            else return std::is_sorted(v.begin(), v.end(), comp);
+            if constexpr (std::is_same<T, Record>::value) {
+                (void)comp;
+                return CheckRecordByKey(v);
+            } else {
+                return std::is_sorted(v.begin(), v.end(), comp);
+            }
         };
         auto check_stable = [comp](const std::vector<T>& v) {
-            if constexpr (std::is_same<T, Record>::value) return CheckRecordStable(v);
-            else return std::is_sorted(v.begin(), v.end(), comp);
+            if constexpr (std::is_same<T, Record>::value) {
+                (void)comp;
+                return CheckRecordStable(v);
+            } else {
+                return std::is_sorted(v.begin(), v.end(), comp);
+            }
         };
 
         verify_typed(data, f_aces,   check_sort,   "ACES sort");
@@ -378,8 +381,10 @@ void run_type_combo(const char* label,
         double tas = measure_typed_us(data, f_aces_s, runs, warmup);
         double tss = measure_typed_us(data, f_std_s,  runs, warmup);
 
-        printf("%-24s %-20s %11.1f %11.1f %11.1f %11.1f\n",
-               label, get_type_name(shapes[s]), ta, ts, tas, tss);
+        printf("%-24s %-20s %11s %11s %11s %11s\n",
+               label, get_type_name(shapes[s]),
+               us_text(ta).c_str(), us_text(ts).c_str(),
+               us_text(tas).c_str(), us_text(tss).c_str());
     }
 }
 
@@ -439,7 +444,7 @@ void bench_antiqsort() {
         auto t1 = Clock::now();
         double us = std::chrono::duration<double, std::micro>(t1 - t0).count();
         bool ok = CheckAdversaryOrder(v, adv);
-        printf("%-34s %12.1f %15lld %8s\n", "naive_qsort（无防护，对照）", us,
+        printf("%-34s %12s %15lld %8s\n", "naive_qsort（无防护，对照）", us_text(us).c_str(),
                adv.comparisons(), ok ? "OK" : "!! 错误");
     }
 
@@ -457,7 +462,8 @@ void bench_antiqsort() {
             comparisons = adv.comparisons();
             if (!CheckAdversaryOrder(v, adv)) ok = false;
         }
-        printf("%-34s %12.1f %15lld %8s\n", label, best, comparisons, ok ? "OK" : "!! 错误");
+        printf("%-34s %12s %15lld %8s\n", label, us_text(best).c_str(), comparisons,
+               ok ? "OK" : "!! 错误");
     };
 
     bench_algo("ACES sort", [](std::vector<int>& v, AntiQsortAdversary& a) {
@@ -540,9 +546,11 @@ int main(int argc, char** argv) {
             double t_pdq  = measure_us(data, f_pdq,  runs, warmup);
             double t_tim  = measure_us(data, f_tim,  runs, warmup);
 
-            printf("%-22s %11.1f %11.1f %11.1f %11.1f %8.2fx %8.2fx\n",
-                   get_type_name(type), t_aces, t_std, t_pdq, t_tim,
-                   t_std / t_aces, t_pdq / t_aces);
+            printf("%-22s %11s %11s %11s %11s %8s %8s\n",
+                   get_type_name(type),
+                   us_text(t_aces).c_str(), us_text(t_std).c_str(),
+                   us_text(t_pdq).c_str(), us_text(t_tim).c_str(),
+                   ratio_text(t_std, t_aces).c_str(), ratio_text(t_pdq, t_aces).c_str());
         }
         printf("\n");
 
@@ -568,9 +576,10 @@ int main(int argc, char** argv) {
             double t_std  = measure_us(data, f_std,  runs, warmup);
             double t_tim  = measure_us(data, f_tim,  runs, warmup);
 
-            printf("%-22s %11.1f %11.1f %11.1f %8.2fx %8.2fx\n",
-                   get_type_name(type), t_aces, t_std, t_tim,
-                   t_std / t_aces, t_tim / t_aces);
+            printf("%-22s %11s %11s %11s %8s %8s\n",
+                   get_type_name(type),
+                   us_text(t_aces).c_str(), us_text(t_std).c_str(), us_text(t_tim).c_str(),
+                   ratio_text(t_std, t_aces).c_str(), ratio_text(t_tim, t_aces).c_str());
         }
         printf("\n");
 
@@ -598,8 +607,9 @@ int main(int argc, char** argv) {
                 double t_ip  = measure_us(data, f_ip,  ip_runs, ip_warmup);
                 double t_std = measure_us(data, f_std, runs, warmup);
 
-                printf("%-22s %11.1f %11.1f %8.2fx\n",
-                       get_type_name(type), t_ip, t_std, t_std / t_ip);
+                printf("%-22s %11s %11s %8s\n",
+                       get_type_name(type), us_text(t_ip).c_str(), us_text(t_std).c_str(),
+                       ratio_text(t_std, t_ip).c_str());
             }
         }
         printf("\n");
@@ -627,8 +637,9 @@ int main(int argc, char** argv) {
             double t_aces = measure_us(data, f_aces, runs, warmup);
             double t_std  = measure_us(data, f_std,  runs, warmup);
 
-            printf("%-22s %11.1f %11.1f %8.2fx\n",
-                   get_type_name(type), t_aces, t_std, t_std / t_aces);
+            printf("%-22s %11s %11s %8s\n",
+                   get_type_name(type), us_text(t_aces).c_str(), us_text(t_std).c_str(),
+                   ratio_text(t_std, t_aces).c_str());
         }
         printf("\n");
 
@@ -655,8 +666,9 @@ int main(int argc, char** argv) {
             double t_aces = measure_us(data, f_aces, runs, warmup);
             double t_std  = measure_us(data, f_std,  runs, warmup);
 
-            printf("%-22s %11.1f %11.1f %8.2fx\n",
-                   get_type_name(type), t_aces, t_std, t_std / t_aces);
+            printf("%-22s %11s %11s %8s\n",
+                   get_type_name(type), us_text(t_aces).c_str(), us_text(t_std).c_str(),
+                   ratio_text(t_std, t_aces).c_str());
         }
         printf("\n");
     }
