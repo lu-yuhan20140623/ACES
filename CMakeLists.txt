@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.14)
 
 project(ACES
-        VERSION 1.21.1
+        VERSION 1.22.0
         DESCRIPTION "Almost-sorted Optimization Sorting Library (header-only)"
         LANGUAGES CXX)
 
@@ -75,4 +75,36 @@ if(ACES_BUILD_BENCHMARK)
     add_executable(aces_adversarial benchmark/adversarial.cpp)
     target_link_libraries(aces_adversarial PRIVATE ACES::aces)
     target_compile_options(aces_adversarial PRIVATE ${ACES_DEV_WARNINGS})
+endif()
+
+# ---- 可选：动态库（C API） ----
+option(ACES_BUILD_DLL "Build the ACES shared library exporting a C API" OFF)
+if(ACES_BUILD_DLL)
+    add_library(aces_shared SHARED dll/aces_dll.cpp)
+    add_library(ACES::shared ALIAS aces_shared)
+
+    target_include_directories(aces_shared PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/dll>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+    target_compile_features(aces_shared PUBLIC cxx_std_17)
+    target_compile_definitions(aces_shared PRIVATE ACES_DLL_EXPORTS)
+    target_compile_options(aces_shared PRIVATE ${ACES_DEV_WARNINGS})
+
+    # 只导出 C API：模板实例与标准库符号不进入导出表
+    set_target_properties(aces_shared PROPERTIES
+        OUTPUT_NAME aces
+        VERSION ${PROJECT_VERSION}
+        SOVERSION 1
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON)
+    if(WIN32)
+        set_target_properties(aces_shared PROPERTIES PREFIX "" IMPORT_PREFIX "")
+    endif()
+
+    install(TARGETS aces_shared EXPORT ACESTargets
+            RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+            LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+            ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+    install(FILES dll/aces_dll.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 endif()

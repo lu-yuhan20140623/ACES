@@ -12,7 +12,7 @@ Header-only 排序库，面向**近有序 / 结构化**数据优化，同时在�
 - `stable_sort_inplace` 提供同语义版本：默认只用一块 ≤ 64 KB 的小缓冲，传 `0` 可完全零分配
 - 另提供 `partial_sort` / `nth_element`
 
-当前版本 **1.21.1**，变更见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本 **1.22.0**，变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
@@ -20,6 +20,7 @@ Header-only 排序库，面向**近有序 / 结构化**数据优化，同时在�
 
 - [快速开始](#快速开始)
 - [接口](#接口)
+- [C API / 动态库](#c-api--动态库)
 - [sort 的路由策略](#sort-的路由策略)
 - [stable_sort 的路由策略](#stable_sort-的路由策略)
 - [性能](#性能)
@@ -102,6 +103,57 @@ std::pmr::monotonic_buffer_resource pool;
 aces::stable_sort_inplace(v.begin(), v.end(), comp,
                           aces::STABLE_INPLACE_BUFFER_BYTES, &pool);
 ```
+
+---
+
+## C API / 动态库
+
+除了直接 include 头文件，也可以把 ACES 编译成动态库，供 C、C#、Python（ctypes）、Rust 等调用。
+C++ 项目仍建议用 `aces.h`：模板在调用点内联，比较器不会退化成间接调用，通常更快。
+
+### 构建
+
+```bash
+cmake -B build -DACES_BUILD_DLL=ON -DACES_BUILD_EXAMPLES=OFF \
+      -DACES_BUILD_TESTS=OFF -DACES_BUILD_BENCHMARK=OFF
+cmake --build build --config Release
+```
+
+产物为 `aces.dll` 与导入库（MinGW 生成 `libaces.dll.a`，MSVC 需要 `.lib`）。不用 CMake 时：
+
+```bash
+g++ -O3 -std=c++17 -DACES_DLL_EXPORTS -shared -static-libgcc -static-libstdc++ \
+    -I. dll/aces_dll.cpp -o aces.dll -Wl,--out-implib,libaces.dll.a
+```
+
+### 接口
+
+[`dll/aces_dll.h`](dll/aces_dll.h) 用显式实例化导出 4 种类型的 C 函数，命名规则 `aces_<操作>_<类型>`，
+类型后缀为 `i32` / `i64` / `f32` / `f64`：
+
+| 操作 | 说明 |
+|------|------|
+| `aces_sort_*` | 不稳定排序，近有序优化 |
+| `aces_stable_sort_*` | 稳定排序 |
+| `aces_stable_sort_inplace_*` | 稳定，小缓冲原地归并（`buffer_bytes = 0` 时零分配） |
+| `aces_partial_sort_*` | `[0, k)` 存放前 k 小且有序 |
+| `aces_nth_element_*` | 第 `nth` 小归位 |
+| `aces_release_buffer_*` | 回收该线程类型缓冲 |
+| `aces_version()` | 版本号字符串 |
+
+```c
+#include "aces_dll.h"
+
+int32_t v[] = {5, 3, 9, 1};
+aces_sort_i32(v, 4, NULL);             /* NULL = 升序 */
+aces_stable_sort_i32(v, 4, my_cmp);    /* 自定义比较器：返回非 0 表示 a < b */
+```
+
+### 限制
+
+- 只接受**连续内存**的指针区间，不支持迭代器或非连续容器
+- 比较器是 C 函数指针，无法内联，因此比头文件版慢一些
+- 对外只提供上述 4 种类型；其它类型请直接用 `aces.h`
 
 ---
 

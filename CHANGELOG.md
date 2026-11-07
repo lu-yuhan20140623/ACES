@@ -2,6 +2,26 @@
 
 本项目遵循语义化版本：主版本号用于不兼容的接口变更，次版本号用于新增功能与性能改进，修订号用于缺陷修复以及测试、基准、文档等不改变库行为的改动。
 
+## 1.22.0
+
+### 动态库形态：C API 导出
+
+库本身仍是 header-only，1.22.0 新增的是**可选的动态库构建**（`ACES_BUILD_DLL=ON`），用于把 ACES 部署给无法直接使用 C++ 头文件的调用方（C / C# / Python(ctypes) / Rust）。
+
+**接口。** 新增 [`dll/aces_dll.h`](dll/aces_dll.h) 与 [`dll/aces_dll.cpp`](dll/aces_dll.cpp)，用显式实例化导出 4 种类型（`int32_t` / `int64_t` / `float` / `double`）的 C 函数，命名规则 `aces_<操作>_<类型>`：
+
+- `aces_sort_*` / `aces_stable_sort_*` / `aces_stable_sort_inplace_*`
+- `aces_partial_sort_*` / `aces_nth_element_*`
+- `aces_release_buffer_*` / `aces_version()`
+
+比较器为可空的 C 函数指针（返回非 0 表示 `a < b`），传 `NULL` 等价于升序；区间统一为连续内存的 `[data, data + n)`。
+
+**构建与导出。** CMake 新增 `ACES_BUILD_DLL` 选项与 `ACES::shared` 目标；Windows 下 `PREFIX`/`IMPORT_PREFIX` 置空，产物为 `aces.dll` + `libaces.dll.a`，并设置 `CXX_VISIBILITY_PRESET hidden`，导出表只保留 C API。安装规则同时安装 `aces_dll.h`。
+
+**已知限制。** 只接受连续内存；比较器无法内联，比头文件版慢；类型集合固定在上述 4 种。
+
+验证：GCC 编译零告警；用纯 C 冒烟程序链接导入库，覆盖 4 种类型的排序、稳定排序、原地稳定排序（`buffer_bytes = 0`）、`partial_sort`、`nth_element`、空区间与越界索引，全部通过。
+
 ## 1.21.1
 
 ### 基准计时在虚拟化环境下的可信度修复

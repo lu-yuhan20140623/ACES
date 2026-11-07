@@ -1,4 +1,4 @@
-﻿// ACES 基本用法示例
+// ACES 基本用法示例
 //
 // 编译：
 //   g++ examples/basic.cpp -I. -o basic -std=c++17 -O2

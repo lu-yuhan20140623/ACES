@@ -1,5 +1,5 @@
 /**
- * ACES v1.21.1 — Almost-sorted Optimization Sorting Library
+ * ACES v1.22.0 — Almost-sorted Optimization Sorting Library
  * Header-only, C++17+, depends only on the standard library.
  *
  * Public API (namespace aces):
@@ -79,9 +79,9 @@
 
 // ==================== Version ====================
 #define ACES_VERSION_MAJOR   1
-#define ACES_VERSION_MINOR   21
-#define ACES_VERSION_PATCH    1
-#define ACES_VERSION_STRING "1.21.1"
+#define ACES_VERSION_MINOR   22
+#define ACES_VERSION_PATCH    0
+#define ACES_VERSION_STRING "1.22.0"
 #define ACES_BUILD_DATE      __DATE__
 
 namespace aces {
