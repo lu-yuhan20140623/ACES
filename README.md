@@ -14,7 +14,7 @@ Header-only C++ 排序库，面向**近有序 / 结构化**数据优化，在全
   1.24.0 起 pipe organ 类长 run 数据改走自然 run 列表并行归并；整型无结构数据走并行基数排序
 - 另提供 `partial_sort` / `nth_element`
 
-当前版本 **1.24.2**，变更见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本 **1.24.3**，变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
