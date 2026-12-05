@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.14)
 
 project(ACES
-        VERSION 1.23.1
+        VERSION 1.24.0
         DESCRIPTION "Almost-sorted Optimization Sorting Library (header-only)"
         LANGUAGES CXX)
 

@@ -43,7 +43,8 @@
  * parallel_sort() / parallel_stable_sort() routing:
  *   规模 < PARALLEL_MIN_SIZE(256K) 或线程数收敛到 1 → 串行实现
  *   已升序 → 返回 ｜ 严格递减 → reverse
- *   pipe organ 类长 run 结构（采样 + run 计数确认）→ 交回串行形态识别
+ *   pipe organ 类长 run 结构（采样 + run 计数确认）→ 自然 run 列表并行归并（长 run 不切开，
+ *                                           碎 run 就地补齐，单对 run 内部按二分切分任务）
  *   无结构 + 整型默认 less → 并行 LSD 基数排序（每趟分片统计 + 分片散射）
  *   其余 → 分块各自串行排序 + 并行归并树（⌈log₂p⌉ 轮，ping-pong）
  *
@@ -91,9 +92,9 @@
 
 // ==================== Version ====================
 #define ACES_VERSION_MAJOR   1
-#define ACES_VERSION_MINOR   23
-#define ACES_VERSION_PATCH    1
-#define ACES_VERSION_STRING "1.23.1"
+#define ACES_VERSION_MINOR   24
+#define ACES_VERSION_PATCH    0
+#define ACES_VERSION_STRING "1.24.0"
 #define ACES_BUILD_DATE      __DATE__
 
 namespace aces {
@@ -1516,6 +1517,105 @@ int sampled_radix_passes(const T* base, int n) {
     return (bits + RADIX_BITS - 1) / RADIX_BITS;
 }
 
+// ---------------- 自然 run 列表的并行归并（长 run 提取 + 最后合并） ----------------
+// 与固定分块不同：边界落在自然 run 末尾，长 run 不会被切开。首轮用 detect_stable_runs
+// 把碎 run 就地补齐成有序 run；之后每轮只做相邻 run 的两两归并，轮数由真实 run 数决定
+// （pipe organ 只有 2 个 run ⇒ 1 轮）。单对 run 内部再按二分切分成互不重叠的叶子任务，
+// 全部叶子交给 run_parallel_tasks，因此即使整轮只有一对 run 也能用满线程。
+//
+// 只用于「run 数很少」的数据（pipe organ 及其变体）。run 多时固定分块 + 归并树更省：
+// 分块内各线程独立消化碎 run，全局只多出 ⌈log₂p⌉ 轮。
+
+inline constexpr int PARALLEL_MERGE_LEAF = 1 << 14;
+
+template <typename T>
+struct MergeTask {
+    T* a0; T* a1;
+    T* b0; T* b1;
+    T* out;
+};
+
+// merge_two: 归并两个不要求相邻的有序区间（稳定：相等先取左）
+template <typename T, typename Compare>
+void merge_two(T* a0, T* a1, T* b0, T* b1, T* out, Compare comp) {
+    if (a0 == a1) { std::move(b0, b1, out); return; }
+    if (b0 == b1) { std::move(a0, a1, out); return; }
+    if (!comp(*b0, *(a1 - 1))) {                  // 左段整体 ≤ 右段
+        out = std::move(a0, a1, out);
+        std::move(b0, b1, out);
+        return;
+    }
+    while (a0 != a1 && b0 != b1) {
+        if (comp(*b0, *a0)) *out++ = std::move(*b0++);
+        else                *out++ = std::move(*a0++);
+    }
+    out = std::move(a0, a1, out);
+    std::move(b0, b1, out);
+}
+
+// split_merge_task: 把一对归并任务按较长一侧二分，形成互不重叠的叶子任务。
+// 切左段时在右段 lower_bound（相等归左，保持稳定）；切右段时在左段 upper_bound。
+template <typename T, typename Compare>
+void split_merge_task(MergeTask<T> t, int depth, std::vector<MergeTask<T>>& tasks, Compare comp) {
+    const std::ptrdiff_t left  = t.a1 - t.a0;
+    const std::ptrdiff_t right = t.b1 - t.b0;
+    if (depth <= 0 || left + right < PARALLEL_MERGE_LEAF) {
+        tasks.push_back(t);
+        return;
+    }
+    if (left >= right) {
+        T* cut = t.a0 + left / 2;
+        T* pos = std::lower_bound(t.b0, t.b1, *cut, comp);
+        split_merge_task(MergeTask<T>{t.a0, cut, t.b0, pos, t.out}, depth - 1, tasks, comp);
+        split_merge_task(MergeTask<T>{cut, t.a1, pos, t.b1,
+                                      t.out + (cut - t.a0) + (pos - t.b0)}, depth - 1, tasks, comp);
+    } else {
+        T* cut = t.b0 + right / 2;
+        T* pos = std::upper_bound(t.a0, t.a1, *cut, comp);
+        split_merge_task(MergeTask<T>{t.a0, pos, t.b0, cut, t.out}, depth - 1, tasks, comp);
+        split_merge_task(MergeTask<T>{pos, t.a1, cut, t.b1,
+                                      t.out + (pos - t.a0) + (cut - t.b0)}, depth - 1, tasks, comp);
+    }
+}
+
+// parallel_merge_run_list: 在自然 run 列表上逐轮并行归并，直到只剩一个 run
+template <typename T, typename Compare>
+void parallel_merge_run_list(T* base, int n, T* buffer, std::vector<int>& run_ends,
+                             int threads, Compare comp) {
+    T* src = base;
+    T* dst = buffer;
+    std::vector<int> next;
+    std::vector<MergeTask<T>> tasks;
+
+    while (run_ends.size() > 1) {
+        const int runs  = static_cast<int>(run_ends.size());
+        const int pairs = (runs + 1) / 2;
+        const int depth = (pairs == 1) ? 5 : 0;   // 只有单对时才在内部继续切分
+
+        tasks.clear();
+        next.clear();
+        next.reserve(static_cast<std::size_t>(pairs));
+
+        for (int p = 0; p < pairs; ++p) {
+            const int lo  = (p == 0) ? 0 : run_ends[2 * p - 1];
+            const int mid = run_ends[2 * p];
+            const int end = (2 * p + 1 < runs) ? run_ends[2 * p + 1] : n;
+            split_merge_task(MergeTask<T>{src + lo, src + mid, src + mid, src + end, dst + lo},
+                             depth, tasks, comp);
+            next.push_back(end);
+        }
+
+        run_parallel_tasks(static_cast<int>(tasks.size()), threads, [&](int i) {
+            const MergeTask<T>& t = tasks[i];
+            merge_two(t.a0, t.a1, t.b0, t.b1, t.out, comp);
+        });
+
+        run_ends.swap(next);
+        std::swap(src, dst);
+    }
+    if (src != base) std::move(src, src + n, base);
+}
+
 // parallel_merge_level: 把 src 上由 in_bounds 描述的若干有序 run 两两归并到 dst。
 // 各对 run 的目标区间互不相交，按 pair 编号并行即可。末尾落单的 run 直接整段搬运。
 template <typename ValueType, typename Compare>
@@ -1592,13 +1692,23 @@ void parallel_stable_sort_impl(Iterator first, Iterator last, Compare comp,
     using ValueType = typename std::iterator_traits<Iterator>::value_type;
     ValueType* base = std::addressof(*first);
 
-    // 极少数长 run 结构（pipe organ 这类）：串行自然归并每轮已是 2n 访存、轮数极少，
-    // 并行的分块 + ⌈log₂p⌉ 轮归并只会更慢，直接交回串行实现。
-    // 先用 O(1) 的 pipe organ 采样做候选，再用真实 run 计数确认——扰动 pipe organ
-    // 的 run 数远超阈值，仍会走并行归并。
+    // 极少数长 run 结构（pipe organ 这类）：提取自然 run 后直接在 run 列表上并行归并。
+    // 长 run 不被切开；轮数由真实 run 数决定，单对 run 内部再按二分切分任务。
     if (looks_like_pipe_organ(first, n, comp) &&
         run_structure_gate(base, n, threads * 2, comp)) {
-        stable_sort_impl(first, last, comp);
+        std::vector<int> run_ends;
+        std::unique_ptr<ValueType[]> run_buffer;
+        try {
+            detect_stable_runs(base, n, run_ends, comp);
+            if (run_ends.size() > 1) {
+                run_buffer.reset(new ValueType[static_cast<std::size_t>(n)]);
+            }
+        } catch (...) {
+            stable_sort_impl(first, last, comp);
+            return;
+        }
+        if (run_ends.size() <= 1) return;
+        parallel_merge_run_list(base, n, run_buffer.get(), run_ends, threads, comp);
         return;
     }
 
@@ -1672,10 +1782,22 @@ void parallel_sort_impl(Iterator first, Iterator last, Compare comp,
     using ValueType = typename std::iterator_traits<Iterator>::value_type;
     ValueType* base = std::addressof(*first);
 
-    // 同上：长 run 数据交回串行的形态识别 + 自然归并
+    // 同上：长 run 数据走自然 run 列表的并行归并（长 run 不被切开）
     if (looks_like_pipe_organ(first, n, comp) &&
         run_structure_gate(base, n, threads * 2, comp)) {
-        sort_impl(first, last, comp);
+        std::vector<int> run_ends;
+        std::unique_ptr<ValueType[]> run_buffer;
+        try {
+            detect_stable_runs(base, n, run_ends, comp);
+            if (run_ends.size() > 1) {
+                run_buffer.reset(new ValueType[static_cast<std::size_t>(n)]);
+            }
+        } catch (...) {
+            sort_impl(first, last, comp);
+            return;
+        }
+        if (run_ends.size() <= 1) return;
+        parallel_merge_run_list(base, n, run_buffer.get(), run_ends, threads, comp);
         return;
     }
 

@@ -781,6 +781,35 @@ void test_parallel() {
         check(v == expect, "parallel_stable_sort 大量重复（10 值）");
     }
 
+    // ---- 2b. pipe organ：2 个超长 run，走自然 run 列表并行归并（长 run 不被切开） ----
+    {
+        const int m = n / 2;
+        std::vector<int> po(n);
+        for (int i = 0; i < m; ++i) po[i] = i;
+        for (int i = m; i < n; ++i) po[i] = n - 1 - i;
+        std::vector<int> expect2 = reference(po);
+
+        std::vector<int> v2 = po;
+        aces::parallel_sort(v2.begin(), v2.end());
+        check(v2 == expect2, "parallel_sort pipe organ（自然 run 并行归并）");
+
+        v2 = po;
+        aces::parallel_stable_sort(v2.begin(), v2.end());
+        check(v2 == expect2, "parallel_stable_sort pipe organ（自然 run 并行归并）");
+
+        // 两个 run 的键区间重叠且存在相等键：run1 的非降序键必须排在 run2 的同键之前
+        std::vector<std::pair<int, int>> pv;
+        pv.reserve(n);
+        int idx = 0;
+        for (int i = 0; i < m; ++i) pv.emplace_back(i / 2, idx++);          // 非降序 run1
+        for (int i = 0; i < n - m; ++i) pv.emplace_back(75000 - i, idx++);  // 严格递减 run2
+        aces::parallel_stable_sort(pv.begin(), pv.end(),
+                                   [](const std::pair<int, int>& a, const std::pair<int, int>& b) {
+                                       return a.first < b.first;
+                                   });
+        check(stable_sorted(pv), "parallel_stable_sort pipe organ 形状下保持稳定（键区间重叠）");
+    }
+
     // ---- 3. 稳定语义：key 相同的元素必须保持原下标顺序 ----
     {
         const int m = 200000;
