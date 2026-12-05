@@ -14,7 +14,7 @@ Header-only C++ 排序库，面向**近有序 / 结构化**数据优化，在全
   1.24.0 起 pipe organ 类长 run 数据改走自然 run 列表并行归并；整型无结构数据走并行基数排序
 - 另提供 `partial_sort` / `nth_element`
 
-当前版本 **1.24.3**，变更见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本 **1.24.4**，变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
@@ -626,6 +626,7 @@ g++ benchmark/adversarial.cpp -I. -o adv -std=c++17 -O2 && ./adv
 | `[nth_element 位置扫描]` | `std::nth_element` | 位置 = 0 / n/4 / n/2 / 3n/4 / n-1 |
 | `[路线]` | 等价自定义比较器 | `stable_sort` 的基数 vs 比较路径；`sort` 作阴性对照 |
 | `[类型与比较器]` | `std::sort` / `std::stable_sort` | 7 种类型/比较器 × 11 形态 |
+| `[完整矩阵]` | `std::*` 同名接口 | 4 种值类型 × 3 种比较器 × 11 形态 × 5 个核心接口，逐格给出耗时、比较次数、峰值内存及三组倍率（`stable_sort` 的缓存会先释放再计入内存） |
 | `[antiqsort]` | naive_qsort / `std::sort` | 对抗性比较序列（McIlroy 对手） |
 
 计时特性：

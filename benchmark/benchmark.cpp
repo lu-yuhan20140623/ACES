@@ -5,13 +5,17 @@
 #include "antiqsort.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <cstdint>
 #include <cstring>
 #include <vector>
 #include <random>
 #include <cmath>
 #include <functional>
+#include <new>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -51,6 +55,78 @@
 #endif
 
 // ==================== Benchmark 测试框架 ====================
+
+// ---------- 动态内存峰值跟踪（完整矩阵用） ----------
+// 重载全局 new/delete，在每个分配前放一个 Header；统计「当前存活字节」的峰值。
+// 只在基准进程内生效，用来量化各算法额外申请的缓冲（如归并/基数用的 n 元素缓冲）。
+namespace memtrack {
+
+struct Header {
+    std::size_t size;
+    void* raw;
+};
+
+inline std::atomic<long long> live_bytes{0};
+inline std::atomic<long long> peak_bytes{0};
+
+inline void add(std::size_t n) {
+    const long long l = live_bytes.fetch_add(static_cast<long long>(n)) +
+                        static_cast<long long>(n);
+    long long p = peak_bytes.load(std::memory_order_relaxed);
+    while (l > p && !peak_bytes.compare_exchange_weak(p, l, std::memory_order_relaxed)) {
+    }
+}
+
+inline void* allocate(std::size_t n, std::size_t alignment) {
+    if (alignment < alignof(Header)) alignment = alignof(Header);
+    const std::size_t total = n + sizeof(Header) + alignment;
+    void* raw = std::malloc(total);
+    if (!raw) throw std::bad_alloc();
+    const std::uintptr_t start =
+        reinterpret_cast<std::uintptr_t>(raw) + sizeof(Header);
+    const std::uintptr_t aligned =
+        (start + alignment - 1) & ~(static_cast<std::uintptr_t>(alignment) - 1);
+    Header* h = reinterpret_cast<Header*>(aligned) - 1;
+    h->size = n;
+    h->raw = raw;
+    add(n);
+    return reinterpret_cast<void*>(aligned);
+}
+
+inline void release(void* p) noexcept {
+    if (!p) return;
+    Header* h = reinterpret_cast<Header*>(p) - 1;
+    live_bytes.fetch_sub(static_cast<long long>(h->size), std::memory_order_relaxed);
+    std::free(h->raw);
+}
+
+inline long long peak_delta(long long base) {
+    long long p = peak_bytes.load(std::memory_order_relaxed) - base;
+    return p < 0 ? 0 : p;
+}
+
+}  // namespace memtrack
+
+void* operator new(std::size_t n) { return memtrack::allocate(n, alignof(std::max_align_t)); }
+void* operator new[](std::size_t n) { return memtrack::allocate(n, alignof(std::max_align_t)); }
+void* operator new(std::size_t n, const std::nothrow_t&) noexcept {
+    try { return memtrack::allocate(n, alignof(std::max_align_t)); } catch (...) { return nullptr; }
+}
+void* operator new[](std::size_t n, const std::nothrow_t&) noexcept {
+    try { return memtrack::allocate(n, alignof(std::max_align_t)); } catch (...) { return nullptr; }
+}
+void* operator new(std::size_t n, std::align_val_t a) { return memtrack::allocate(n, static_cast<std::size_t>(a)); }
+void* operator new[](std::size_t n, std::align_val_t a) { return memtrack::allocate(n, static_cast<std::size_t>(a)); }
+void operator delete(void* p) noexcept { memtrack::release(p); }
+void operator delete[](void* p) noexcept { memtrack::release(p); }
+void operator delete(void* p, std::size_t) noexcept { memtrack::release(p); }
+void operator delete[](void* p, std::size_t) noexcept { memtrack::release(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { memtrack::release(p); }
+void operator delete[](void* p, const std::nothrow_t&) noexcept { memtrack::release(p); }
+void operator delete(void* p, std::align_val_t) noexcept { memtrack::release(p); }
+void operator delete[](void* p, std::align_val_t) noexcept { memtrack::release(p); }
+void operator delete(void* p, std::size_t, std::align_val_t) noexcept { memtrack::release(p); }
+void operator delete[](void* p, std::size_t, std::align_val_t) noexcept { memtrack::release(p); }
 
 // 计时统一使用 steady_clock（单调时钟，不受系统时间调整影响），单位微秒
 using Clock = std::chrono::steady_clock;
@@ -435,6 +511,224 @@ void bench_types(int n) {
                         [](int a, int b) { return (a & 0xFF) < (b & 0xFF); },
                         runs, warmup);
     printf("\n");
+}
+
+// ---------- 分组 7：完整矩阵（4 种类型 × 3 种比较器，时间 / 比较次数 / 峰值内存） ----------
+// 每个组合都跑与主表相同的 11 种形态、5 个核心接口，并给出三组指标与倍率：
+//   时间 = ACES / std（倍率 = std / ACES，越大 ACES 越快）
+//   比较次数在「强制比较路径」下统计（基数排序本身不做比较，故该列反映比较路径）
+//   峰值内存 = 单次执行期间新增的存活字节峰值（倍率 = std / ACES，越大 ACES 越省）
+
+inline constexpr int METRIC_N = 50000;
+
+template <typename Comp>
+struct CountedComp {
+    Comp base;
+    long long* count;
+    template <typename A, typename B>
+    bool operator()(const A& a, const B& b) const {
+        ++*count;
+        return base(a, b);
+    }
+};
+
+// 自定义比较器：数值按末位、字符串按末位字符（制造大量等价元素）
+template <typename T>
+struct KeyLess;
+
+template <>
+struct KeyLess<int> {
+    bool operator()(int a, int b) const { return (a % 10) < (b % 10); }
+};
+template <>
+struct KeyLess<long long> {
+    bool operator()(long long a, long long b) const { return (a % 10) < (b % 10); }
+};
+template <>
+struct KeyLess<double> {
+    bool operator()(double a, double b) const {
+        return std::fmod(a, 10.0) < std::fmod(b, 10.0);
+    }
+};
+template <>
+struct KeyLess<std::string> {
+    bool operator()(const std::string& a, const std::string& b) const {
+        return a.back() < b.back();   // 按末位字符，制造 10 个等价类
+    }
+};
+
+struct MetricResult {
+    double us = 0.0;
+    long long comparisons = 0;
+    long long peak_bytes = 0;
+};
+
+inline std::string mem_text(long long b) {
+    char buf[32];
+    if (b >= 1024LL * 1024) {
+        std::snprintf(buf, sizeof buf, "%.1f MB", double(b) / 1048576.0);
+    } else if (b >= 1024) {
+        std::snprintf(buf, sizeof buf, "%.1f KB", double(b) / 1024.0);
+    } else {
+        std::snprintf(buf, sizeof buf, "%lld B", b);
+    }
+    return buf;
+}
+
+template <typename T, typename Comp>
+bool check_sorted_by(const std::vector<T>& v, Comp comp) {
+    return std::is_sorted(v.begin(), v.end(), comp);
+}
+
+template <typename T, typename Comp>
+bool check_partial_by(const std::vector<T>& v, int k, Comp comp) {
+    return std::is_sorted(v.begin(), v.begin() + k, comp);
+}
+
+template <typename T, typename Comp>
+bool check_nth_by(const std::vector<T>& v, int nth, Comp comp) {
+    if (nth < 0 || nth >= static_cast<int>(v.size())) return true;
+    for (int i = 0; i < nth; ++i) {
+        if (comp(v[static_cast<std::size_t>(nth)], v[static_cast<std::size_t>(i)])) return false;
+    }
+    for (std::size_t i = static_cast<std::size_t>(nth) + 1; i < v.size(); ++i) {
+        if (comp(v[i], v[static_cast<std::size_t>(nth)])) return false;
+    }
+    return true;
+}
+
+// 同一算法的三组指标：时间（普通比较器）/ 比较次数（计数比较器）/ 峰值内存（普通比较器）
+template <typename T, typename Comp, typename Algo, typename Verify>
+MetricResult measure_algo(const std::vector<T>& data, const Algo& algo, Comp comp,
+                          int runs, int warmup, Verify verify, const char* label,
+                          bool aces_algo) {
+    auto plain = [&algo, comp](std::vector<T>& v) { algo(v, comp); };
+    const double us = measure_us(data, plain, runs, warmup);
+
+    long long count = 0;
+    {
+        std::vector<T> v = data;
+        algo(v, CountedComp<Comp>{comp, &count});
+        if (!verify(v)) std::printf("  !! %s 结果错误\n", label);
+    }
+
+    long long peak = 0;
+    {
+        // ACES 的基数/归并缓冲是线程局部缓存；先释放，保证本次分配被计入峰值，
+        // 否则「复用缓存」会显示成 0 字节。
+        if (aces_algo) aces::release_buffer<T>();
+        std::vector<T> v = data;   // 拷贝在重置峰值之前完成，不计入算法内存
+        const long long base = memtrack::live_bytes.load(std::memory_order_relaxed);
+        memtrack::peak_bytes.store(base, std::memory_order_relaxed);
+        algo(v, comp);
+        peak = memtrack::peak_delta(base);
+    }
+    if (aces_algo) {
+        // 重新预热线程局部缓冲，避免刚释放缓存导致后续行的时间测量多算一次分配
+        std::vector<T> w = data;
+        algo(w, comp);
+    }
+    return MetricResult{us, count, peak};
+}
+
+template <typename T, typename Comp, typename AlgoA, typename AlgoS, typename Verify>
+void emit_metric_row(const char* api, const char* shape,
+                     const std::vector<T>& data, Comp comp,
+                     AlgoA algo_a, AlgoS algo_s,
+                     Verify verify_a, Verify verify_s,
+                     int runs, int warmup) {
+    const MetricResult ma = measure_algo(data, algo_a, comp, runs, warmup, verify_a, api, true);
+    const MetricResult ms = measure_algo(data, algo_s, comp, runs, warmup, verify_s, api, false);
+    std::printf("%-13s %-20s %10s %10s %7s %11lld %11lld %7s %9s %9s %7s\n",
+                api, shape,
+                us_text(ma.us).c_str(), us_text(ms.us).c_str(),
+                ratio_text(ms.us, ma.us).c_str(),
+                ma.comparisons, ms.comparisons,
+                ratio_text(static_cast<double>(ms.comparisons),
+                           static_cast<double>(ma.comparisons)).c_str(),
+                mem_text(ma.peak_bytes).c_str(), mem_text(ms.peak_bytes).c_str(),
+                ratio_text(static_cast<double>(ms.peak_bytes),
+                           static_cast<double>(ma.peak_bytes)).c_str());
+}
+
+template <typename T, typename Comp>
+void run_metric_combo(const char* type_label, const char* comp_label,
+                      const std::vector<DataType>& shapes,
+                      const std::vector<std::vector<int>>& keys_by_shape,
+                      Comp comp, int runs, int warmup) {
+    std::printf("[完整矩阵] %s × %s  N=%d\n", type_label, comp_label, METRIC_N);
+    std::printf("%-13s %-20s %10s %10s %7s %11s %11s %7s %9s %9s %7s\n",
+                "接口", "场景", "ACES时间", "std时间", "时间倍率",
+                "ACES比较", "std比较", "比较倍率", "ACES内存", "std内存", "内存倍率");
+    std::printf("--------------------------------------------------------------------------------------------------------------\n");
+
+    for (std::size_t s = 0; s < shapes.size(); ++s) {
+        const std::vector<T> data = make_typed<T>(keys_by_shape[s]);
+        const int k = static_cast<int>(data.size()) / 1000;
+        const int nth = static_cast<int>(data.size()) / 2;
+        const char* shape = get_type_name(shapes[s]);
+
+        auto verify_sorted  = [comp](const std::vector<T>& v) { return check_sorted_by(v, comp); };
+        auto verify_partial = [comp, k](const std::vector<T>& v) { return check_partial_by(v, k, comp); };
+        auto verify_nth     = [comp, nth](const std::vector<T>& v) { return check_nth_by(v, nth, comp); };
+
+        emit_metric_row<T>("sort", shape, data, comp,
+            [](std::vector<T>& v, auto c) { aces::sort(v.begin(), v.end(), c); },
+            [](std::vector<T>& v, auto c) { std::sort(v.begin(), v.end(), c); },
+            verify_sorted, verify_sorted, runs, warmup);
+
+        emit_metric_row<T>("stable_sort", shape, data, comp,
+            [](std::vector<T>& v, auto c) { aces::stable_sort(v.begin(), v.end(), c); },
+            [](std::vector<T>& v, auto c) { std::stable_sort(v.begin(), v.end(), c); },
+            verify_sorted, verify_sorted, runs, warmup);
+
+        emit_metric_row<T>("stable_inplace", shape, data, comp,
+            [](std::vector<T>& v, auto c) { aces::stable_sort_inplace(v.begin(), v.end(), c); },
+            [](std::vector<T>& v, auto c) { std::stable_sort(v.begin(), v.end(), c); },
+            verify_sorted, verify_sorted, runs, warmup);
+
+        emit_metric_row<T>("partial_sort", shape, data, comp,
+            [k](std::vector<T>& v, auto c) { aces::partial_sort(v.begin(), v.begin() + k, v.end(), c); },
+            [k](std::vector<T>& v, auto c) { std::partial_sort(v.begin(), v.begin() + k, v.end(), c); },
+            verify_partial, verify_partial, runs, warmup);
+
+        emit_metric_row<T>("nth_element", shape, data, comp,
+            [nth](std::vector<T>& v, auto c) { aces::nth_element(v.begin(), v.begin() + nth, v.end(), c); },
+            [nth](std::vector<T>& v, auto c) { std::nth_element(v.begin(), v.begin() + nth, v.end(), c); },
+            verify_nth, verify_nth, runs, warmup);
+    }
+    std::printf("\n");
+}
+
+void bench_metric_matrix() {
+    const std::vector<DataType> shapes = all_shapes();
+    std::mt19937 rng(20260101);
+    std::vector<std::vector<int>> keys;
+    keys.reserve(shapes.size());
+    for (DataType s : shapes) keys.push_back(generate_data(s, METRIC_N, rng));
+
+    const int runs = 2;
+    const int warmup = 1;
+
+    std::printf("==================== 完整矩阵：4 种值类型 × 3 种比较器 ====================\n");
+    std::printf("每个组合都跑 11 种形态 × 5 个核心接口；比较次数在强制比较路径下统计\n");
+    std::printf("自定义比较器：数值按末位、字符串按末位字符（制造大量等价元素）\n\n");
+
+    run_metric_combo<int>("int", "std::less<>", shapes, keys, std::less<>{}, runs, warmup);
+    run_metric_combo<int>("int", "std::greater<>", shapes, keys, std::greater<>{}, runs, warmup);
+    run_metric_combo<int>("int", "自定义(末位)", shapes, keys, KeyLess<int>{}, runs, warmup);
+
+    run_metric_combo<long long>("long long", "std::less<>", shapes, keys, std::less<>{}, runs, warmup);
+    run_metric_combo<long long>("long long", "std::greater<>", shapes, keys, std::greater<>{}, runs, warmup);
+    run_metric_combo<long long>("long long", "自定义(末位)", shapes, keys, KeyLess<long long>{}, runs, warmup);
+
+    run_metric_combo<double>("double", "std::less<>", shapes, keys, std::less<>{}, runs, warmup);
+    run_metric_combo<double>("double", "std::greater<>", shapes, keys, std::greater<>{}, runs, warmup);
+    run_metric_combo<double>("double", "自定义(末位)", shapes, keys, KeyLess<double>{}, runs, warmup);
+
+    run_metric_combo<std::string>("std::string", "std::less<>", shapes, keys, std::less<>{}, runs, warmup);
+    run_metric_combo<std::string>("std::string", "std::greater<>", shapes, keys, std::greater<>{}, runs, warmup);
+    run_metric_combo<std::string>("std::string", "自定义(末位字符)", shapes, keys, KeyLess<std::string>{}, runs, warmup);
 }
 
 // ---------- 分组 5b：并行接口的类型 / 比较器矩阵 ----------
@@ -1117,9 +1411,10 @@ int main(int argc, char** argv) {
         printf("\n");
     }
 
-    // 附加分组与规模无关各跑一次：值类型/比较器、并行类型矩阵、缓冲预算、
+    // 附加分组与规模无关各跑一次：值类型/比较器、完整矩阵、并行类型矩阵、缓冲预算、
     // partial/nth 参数扫描、内部路线对比、线程伸缩、对抗性输入
     bench_types(100000);
+    bench_metric_matrix();
     bench_parallel_types(300000);
     bench_inplace_buffers();
     bench_selection_sweep();
