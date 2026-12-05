@@ -93,8 +93,8 @@
 // ==================== Version ====================
 #define ACES_VERSION_MAJOR   1
 #define ACES_VERSION_MINOR   24
-#define ACES_VERSION_PATCH    0
-#define ACES_VERSION_STRING "1.24.0"
+#define ACES_VERSION_PATCH    1
+#define ACES_VERSION_STRING "1.24.1"
 #define ACES_BUILD_DATE      __DATE__
 
 namespace aces {
@@ -1703,7 +1703,10 @@ void parallel_stable_sort_impl(Iterator first, Iterator last, Compare comp,
             if (run_ends.size() > 1) {
                 run_buffer.reset(new ValueType[static_cast<std::size_t>(n)]);
             }
-        } catch (...) {
+        } catch (const std::bad_alloc&) {
+            stable_sort_impl(first, last, comp);
+            return;
+        } catch (const std::length_error&) {
             stable_sort_impl(first, last, comp);
             return;
         }
@@ -1792,7 +1795,10 @@ void parallel_sort_impl(Iterator first, Iterator last, Compare comp,
             if (run_ends.size() > 1) {
                 run_buffer.reset(new ValueType[static_cast<std::size_t>(n)]);
             }
-        } catch (...) {
+        } catch (const std::bad_alloc&) {
+            sort_impl(first, last, comp);
+            return;
+        } catch (const std::length_error&) {
             sort_impl(first, last, comp);
             return;
         }

@@ -14,7 +14,7 @@ Header-only C++ 排序库，面向**近有序 / 结构化**数据优化，在全
   1.24.0 起 pipe organ 类长 run 数据改走自然 run 列表并行归并；整型无结构数据走并行基数排序
 - 另提供 `partial_sort` / `nth_element`
 
-当前版本 **1.24.0**，变更见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本 **1.24.1**，变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
@@ -557,7 +557,7 @@ ACES/
 ├── examples/
 │   └── basic.cpp           # 用法示例
 ├── tests/
-│   └── test_aces.cpp       # 断言式正确性测试 + 随机模糊 + 鲁棒性 + 并行接口
+│   └── test_aces.cpp       # 断言式测试：每条路线都有「形态 × 类型 × 规模」矩阵 + 鲁棒性
 ├── benchmark/
 │   ├── benchmark.cpp       # 对比基准（6 个排序接口 + 值类型/比较器 + antiqsort）
 │   ├── reference_sorts.h   # 参考实现：pdqsort / timsort / naive_qsort / 分块并行归并

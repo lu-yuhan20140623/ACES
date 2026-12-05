@@ -113,6 +113,63 @@ bool stable_sorted(const std::vector<std::pair<int, int>>& v) {
     return true;
 }
 
+// 按模式生成键序列：0 随机 / 1 近有序 1% / 2 重复 10 值 / 3 完全逆序 / 4 pipe organ
+// / 5 锯齿 4 值 / 6 高度有序 0.1%
+std::vector<int> make_shape_keys(int mode, int n, std::mt19937& rng, int domain = 1000000) {
+    std::vector<int> keys(static_cast<std::size_t>(n));
+    switch (mode) {
+        case 0:
+            for (auto& x : keys) x = static_cast<int>(rng() % static_cast<unsigned>(domain));
+            break;
+        case 1:
+            std::iota(keys.begin(), keys.end(), 0);
+            for (int k = 0; n > 1 && k < n / 100; ++k) {
+                std::swap(keys[rng() % keys.size()], keys[rng() % keys.size()]);
+            }
+            break;
+        case 2:
+            for (auto& x : keys) x = static_cast<int>(rng() % 10);
+            break;
+        case 3:
+            std::iota(keys.rbegin(), keys.rend(), 0);
+            break;
+        case 4:
+            for (int i = 0; i < n; ++i) keys[i] = (i < n / 2) ? i : (n - 1 - i);
+            break;
+        case 5:
+            for (int i = 0; i < n; ++i) keys[i] = i % 4;
+            break;
+        default:
+            std::iota(keys.begin(), keys.end(), 0);
+            for (int k = 0; n > 1 && k < n / 1000; ++k) {
+                std::swap(keys[rng() % keys.size()], keys[rng() % keys.size()]);
+            }
+            break;
+    }
+    return keys;
+}
+
+// 元素集合不变量：std::is_permutation 在重复值密集时是 O(n²)（实测 20 万元素约 2.8 s），
+// 大规模用例改用「两边各自按 comp 排序后逐位判断等价」的 O(n log n) 版本。
+template <typename T, typename Comp>
+bool same_multiset(const std::vector<T>& a, const std::vector<T>& b, Comp comp) {
+    if (a.size() != b.size()) return false;
+    std::vector<T> x = a;
+    std::vector<T> y = b;
+    std::sort(x.begin(), x.end(), comp);
+    std::sort(y.begin(), y.end(), comp);
+    for (std::size_t i = 0; i < x.size(); ++i) {
+        if (comp(x[i], y[i]) || comp(y[i], x[i])) return false;
+    }
+    return true;
+}
+
+// 默认 less 的排列检查（要求 T 可比较；int / pair 等）
+template <typename T>
+bool permutation_of(const std::vector<T>& a, const std::vector<T>& b) {
+    return same_multiset(a, b, std::less<>{});
+}
+
 void test_edges() {
     std::cout << "边界情况\n";
 
@@ -141,6 +198,51 @@ void test_edges() {
     std::vector<int> dup{3, 1, 3, 1, 2, 2, 3, 1};
     aces::sort(dup.begin(), dup.end());
     check(sorted(dup), "重复值");
+
+    // 插入排序阈值（24）附近与并行门槛以下的小规模：五个全排序接口逐一核对
+    for (int n : {0, 1, 2, 3, 8, 16, 23, 24, 25, 40}) {
+        std::vector<int> v(static_cast<std::size_t>(n));
+        for (int i = 0; i < n; ++i) v[i] = (i * 37) % 11;
+        std::vector<int> expect = v;
+        std::sort(expect.begin(), expect.end());
+        const std::string tag = " (n=" + std::to_string(n) + ")";
+
+        std::vector<int> a = v;
+        aces::sort(a.begin(), a.end());
+        check(a == expect, "sort 小规模" + tag);
+
+        std::vector<int> b = v;
+        aces::stable_sort(b.begin(), b.end());
+        check(b == expect, "stable_sort 小规模" + tag);
+
+        std::vector<int> c = v;
+        aces::stable_sort_inplace(c.begin(), c.end());
+        check(c == expect, "stable_sort_inplace 小规模" + tag);
+
+        std::vector<int> d = v;
+        aces::parallel_sort(d.begin(), d.end());
+        check(d == expect, "parallel_sort 小规模" + tag);
+
+        std::vector<int> e = v;
+        aces::parallel_stable_sort(e.begin(), e.end());
+        check(e == expect, "parallel_stable_sort 小规模" + tag);
+    }
+
+    // 缓冲回收：release_buffer 之后再次排序仍正确（缓冲会按需重建）
+    {
+        std::vector<int> v(20000);
+        for (int i = 0; i < 20000; ++i) v[i] = (i * 7919) % 20000;
+        std::vector<int> expect = v;
+        std::sort(expect.begin(), expect.end());
+
+        aces::stable_sort(v.begin(), v.end());
+        check(v == expect, "stable_sort 首次排序（建立缓冲）");
+        aces::release_buffer<int>();
+        v = expect;
+        std::reverse(v.begin(), v.end());
+        aces::stable_sort(v.begin(), v.end());
+        check(v == expect, "release_buffer 后再次稳定排序仍正确");
+    }
 }
 
 void test_stability() {
@@ -163,23 +265,115 @@ void test_stability() {
 }
 
 void test_selection() {
-    std::cout << "选择类接口\n";
+    std::cout << "选择类接口（partial_sort / nth_element）\n";
+    std::mt19937 rng(20261210);
 
-    std::vector<int> v{5, 3, 8, 1, 9, 2, 7, 4, 6, 0};
+    auto reference = [](const std::vector<int>& v) {
+        std::vector<int> e = v;
+        std::sort(e.begin(), e.end());
+        return e;
+    };
 
-    std::vector<int> p = v;
-    aces::partial_sort(p.begin(), p.begin() + 3, p.end());
-    check(std::is_sorted(p.begin(), p.begin() + 3), "partial_sort 前 k 个有序");
-    check(p[0] == 0 && p[1] == 1 && p[2] == 2, "partial_sort 取到最小的 k 个");
+    // 规模 × 形态 × k 的矩阵
+    for (int n : {0, 1, 2, 16, 257, 3000}) {
+        for (int mode = 0; mode < 5; ++mode) {
+            std::vector<int> keys = make_shape_keys(mode, n, rng, 1000);
+            std::vector<int> expect = reference(keys);
+            const std::string tag =
+                " (n=" + std::to_string(n) + ", shape=" + std::to_string(mode) + ")";
 
-    std::vector<int> n = v;
-    aces::nth_element(n.begin(), n.begin() + 4, n.end());
-    check(n[4] == 4, "nth_element 第 5 小元素就位");
-    bool partitioned = std::all_of(n.begin(), n.begin() + 4,
-                                   [&](int x) { return x <= n[4]; }) &&
-                       std::all_of(n.begin() + 5, n.end(),
-                                   [&](int x) { return x > n[4]; });
-    check(partitioned, "nth_element 左侧不大于、右侧大于该元素");
+            for (int k : {0, 1, n / 2, n - 1, n}) {
+                if (k < 0 || k > n) continue;
+                const std::string ktag = tag + " k=" + std::to_string(k);
+
+                std::vector<int> v = keys;
+                aces::partial_sort(v.begin(), v.begin() + k, v.end());
+                check(std::is_sorted(v.begin(), v.begin() + k), "partial_sort 前 k 个有序" + ktag);
+
+                bool k_smallest = true;
+                for (int i = 0; i < k && k_smallest; ++i) {
+                    if (v[i] != expect[i]) k_smallest = false;
+                }
+                check(k_smallest, "partial_sort 取出最小的 k 个" + ktag);
+                check(permutation_of(v, keys), "partial_sort 保持元素集合" + ktag);
+            }
+
+            if (n > 0) {
+                const int mid = n / 2;
+                std::vector<int> v = keys;
+                aces::nth_element(v.begin(), v.begin() + mid, v.end());
+                check(v[mid] == expect[mid], "nth_element 第 n/2 小就位" + tag);
+                bool part = true;
+                for (int i = 0; i < mid; ++i) {
+                    if (v[i] > v[mid]) part = false;
+                }
+                for (int i = mid + 1; i < n; ++i) {
+                    if (v[i] < v[mid]) part = false;
+                }
+                check(part, "nth_element 左右分区正确" + tag);
+                check(permutation_of(v, keys), "nth_element 保持元素集合" + tag);
+            }
+        }
+    }
+
+    // 降序比较器
+    {
+        std::vector<int> keys = make_shape_keys(0, 2000, rng, 100000);
+        std::vector<int> expect = keys;
+        std::sort(expect.begin(), expect.end(), std::greater<>{});
+
+        std::vector<int> v = keys;
+        aces::partial_sort(v.begin(), v.begin() + 200, v.end(), std::greater<>{});
+        check(std::is_sorted(v.begin(), v.begin() + 200, std::greater<>{}),
+              "partial_sort 降序前 k 个有序");
+        bool same = true;
+        for (int i = 0; i < 200; ++i) {
+            if (v[i] != expect[i]) same = false;
+        }
+        check(same, "partial_sort 降序取到最大的 k 个");
+
+        std::vector<int> w = keys;
+        aces::nth_element(w.begin(), w.begin() + 1000, w.end(), std::greater<>{});
+        check(w[1000] == expect[1000], "nth_element 降序第 n/2 位正确");
+    }
+
+    // 非整型值类型
+    {
+        std::vector<std::string> v;
+        v.reserve(800);
+        for (int i = 0; i < 800; ++i) {
+            v.push_back(std::string(static_cast<std::size_t>(1 + i % 4), char('a' + i % 7)));
+        }
+        std::vector<std::string> expect = v;
+        std::sort(expect.begin(), expect.end());
+
+        std::vector<std::string> got = v;
+        aces::partial_sort(got.begin(), got.begin() + 40, got.end());
+        check(std::is_sorted(got.begin(), got.begin() + 40), "partial_sort 处理 std::string 前缀有序");
+        check(std::equal(got.begin(), got.begin() + 40, expect.begin()),
+              "partial_sort 处理 std::string 取到最小 40 个");
+
+        std::vector<std::string> w = v;
+        aces::nth_element(w.begin(), w.begin() + 400, w.end());
+        check(w[400] == expect[400], "nth_element 处理 std::string");
+    }
+
+    // 非连续区间（deque）：这两个接口只要求随机访问
+    {
+        std::deque<int> d(2000);
+        for (auto& x : d) x = static_cast<int>(rng() % 1000);
+        std::vector<int> ref(d.begin(), d.end());
+        std::sort(ref.begin(), ref.end());
+
+        aces::partial_sort(d.begin(), d.begin() + 100, d.end());
+        check(std::is_sorted(d.begin(), d.begin() + 100), "partial_sort deque 前 100 有序");
+        check(std::equal(d.begin(), d.begin() + 100, ref.begin()), "partial_sort deque 取到最小 100 个");
+
+        std::deque<int> d2(d);
+        std::shuffle(d2.begin(), d2.end(), rng);
+        aces::nth_element(d2.begin(), d2.begin() + 1000, d2.end());
+        check(d2[1000] == ref[1000], "nth_element deque 中位数就位");
+    }
 }
 
 // 稳定排序的整型基数路径：覆盖负数、无符号、64 位、值域极窄
@@ -299,8 +493,30 @@ template <typename T, typename Comp>
 void check_sorted_result(const std::vector<T>& got, const std::vector<T>& input,
                          Comp comp, const std::string& label) {
     check(std::is_sorted(got.begin(), got.end(), comp), label + " 有序");
-    check(got.size() == input.size() && std::is_permutation(got.begin(), got.end(), input.begin()),
-          label + " 是原输入的排列");
+    check(got.size() == input.size(), label + " 元素数量不变");
+    if (got.size() <= 20000) {
+        check(std::is_permutation(got.begin(), got.end(), input.begin()),
+              label + " 是原输入的排列");
+    } else {
+        check(same_multiset(got, input, comp), label + " 是原输入的排列（多重集一致）");
+    }
+}
+
+// 稳定结果校验：有序 + 是原输入的排列 +（Record）同键元素保持原下标顺序
+template <typename T, typename Comp>
+void check_stable_result(const std::vector<T>& got, const std::vector<T>& input,
+                         Comp comp, const std::string& label) {
+    check_sorted_result(got, input, comp, label);
+    if constexpr (std::is_same<T, Record>::value) {
+        bool stable = true;
+        for (std::size_t i = 1; i < got.size(); ++i) {
+            if (got[i].key == got[i - 1].key && got[i].payload < got[i - 1].payload) {
+                stable = false;
+                break;
+            }
+        }
+        check(stable, label + " 保持同键元素相对顺序");
+    }
 }
 
 template <typename T, typename Comp>
@@ -365,6 +581,150 @@ void test_types_and_comparators() {
         run_type_case<Record>(key_sets[m], record_comp, "Record/按key" + shape);
         run_type_case<int>(key_sets[m], std::greater<>{}, "int/greater" + shape);
         run_type_case<int>(key_sets[m], low_byte_comp, "int/低8位" + shape);
+    }
+}
+
+// 稳定排序三条实现（基数 / run 归并 / 原地小缓冲）共用同一套「形态 × 类型」矩阵。
+// 小规模时整型默认 less 走基数排序；大规模（> STABLE_RADIX_SMALL_N）有结构的数据走 run 归并。
+template <typename T, typename Comp>
+void run_stable_type_case(const std::vector<int>& keys, Comp comp, const std::string& label) {
+    std::vector<T> input = build_typed<T>(keys);
+
+    std::vector<T> s = input;
+    aces::stable_sort(s.begin(), s.end(), comp);
+    check_stable_result(s, input, comp, label + " stable_sort");
+
+    std::vector<T> ip = input;
+    aces::stable_sort_inplace(ip.begin(), ip.end(), comp);
+    check_stable_result(ip, input, comp, label + " stable_sort_inplace");
+}
+
+void test_stable_matrix() {
+    std::cout << "稳定排序矩阵（形态 × 类型）\n";
+    std::mt19937 rng(20261208);
+    auto record_comp = [](const Record& a, const Record& b) { return a.key < b.key; };
+    auto low_byte_comp = [](int a, int b) { return (a & 0xFF) < (b & 0xFF); };
+
+    for (int size : {5000, 120000}) {
+        for (int mode = 0; mode < 5; ++mode) {
+            const std::vector<int> keys = make_shape_keys(mode, size, rng, size < 10000 ? 1000 : 1000000);
+            const std::string shape =
+                " size=" + std::to_string(size) + " shape=" + std::to_string(mode);
+            run_stable_type_case<int>(keys, std::less<>{}, "int/less" + shape);
+            run_stable_type_case<long long>(keys, std::less<>{}, "long long/less" + shape);
+            run_stable_type_case<double>(keys, std::less<>{}, "double/less" + shape);
+            run_stable_type_case<std::string>(keys, std::less<>{}, "string/less" + shape);
+            run_stable_type_case<Record>(keys, record_comp, "Record/按key" + shape);
+            run_stable_type_case<int>(keys, std::greater<>{}, "int/greater" + shape);
+            run_stable_type_case<int>(keys, low_byte_comp, "int/低8位" + shape);
+        }
+    }
+}
+
+// 稳定排序的各条路线：基数快路径、run 归并（galloping 开/关）、阈值两侧、降级链
+void test_stable_routes() {
+    std::cout << "稳定排序路线\n";
+    std::mt19937 rng(20261209);
+
+    auto expect_of = [](const std::vector<int>& v) {
+        std::vector<int> e = v;
+        std::sort(e.begin(), e.end());
+        return e;
+    };
+
+    // 1) 基数路径的两条快路径：已升序（早退）与严格逆序（整体 reverse）
+    for (int n : {5000, 400000}) {
+        std::vector<int> asc(static_cast<std::size_t>(n));
+        std::iota(asc.begin(), asc.end(), 0);
+        std::vector<int> v = asc;
+        aces::stable_sort(v.begin(), v.end());
+        check(v == asc, "stable_sort 已升序直接返回 (n=" + std::to_string(n) + ")");
+        v = asc;
+        aces::stable_sort_inplace(v.begin(), v.end());
+        check(v == asc, "stable_sort_inplace 已升序直接返回 (n=" + std::to_string(n) + ")");
+
+        std::vector<int> desc = asc;
+        std::reverse(desc.begin(), desc.end());
+        v = desc;
+        aces::stable_sort(v.begin(), v.end());
+        check(v == asc, "stable_sort 严格逆序整体翻转 (n=" + std::to_string(n) + ")");
+        v = desc;
+        aces::stable_sort_inplace(v.begin(), v.end());
+        check(v == asc, "stable_sort_inplace 严格逆序整体翻转 (n=" + std::to_string(n) + ")");
+    }
+
+    // 2) 跨 STABLE_RADIX_SMALL_N 阈值两侧：小规模结构化数据仍走基数，大规模改走 run 归并
+    for (int n : {65535, 65536, 65537}) {
+        for (int mode : {0, 1, 4}) {
+            const std::vector<int> base = make_shape_keys(mode, n, rng, 1000000);
+            std::vector<int> expect = expect_of(base);
+            const std::string tag =
+                " (n=" + std::to_string(n) + ", shape=" + std::to_string(mode) + ")";
+            std::vector<int> v = base;
+            aces::stable_sort(v.begin(), v.end());
+            check(v == expect, "stable_sort 阈值两侧" + tag);
+            v = base;
+            aces::stable_sort_inplace(v.begin(), v.end());
+            check(v == expect, "stable_sort_inplace 阈值两侧" + tag);
+        }
+    }
+
+    // 3) 大规模七种形态：随机/近有序/高度有序/重复/逆序/pipe organ/锯齿
+    {
+        const int n = 400000;
+        for (int mode = 0; mode < 7; ++mode) {
+            const std::vector<int> base = make_shape_keys(mode, n, rng, 1000000);
+            std::vector<int> expect = expect_of(base);
+            const std::string tag = " (shape=" + std::to_string(mode) + ")";
+            std::vector<int> v = base;
+            aces::stable_sort(v.begin(), v.end());
+            check(v == expect, "stable_sort 大规模" + tag);
+            v = base;
+            aces::stable_sort_inplace(v.begin(), v.end());
+            check(v == expect, "stable_sort_inplace 大规模" + tag);
+        }
+    }
+
+    // 4) 窄值域（10 个取值）：基数排序的高位趟应被整趟跳过，结果仍正确
+    {
+        std::vector<int> v(400000);
+        for (auto& x : v) x = static_cast<int>(rng() % 10);
+        std::vector<int> expect = expect_of(v);
+        aces::stable_sort(v.begin(), v.end());
+        check(v == expect, "stable_sort 窄值域（10 值，跳过高位趟）");
+    }
+
+    // 5) 大规模分配失败：必须降级到零分配路径，不抛异常且结果正确稳定
+    {
+        auto cmp_key = [](const Record& a, const Record& b) { return a.key < b.key; };
+        std::vector<Record> v(200000);
+        for (int i = 0; i < 200000; ++i) v[i] = Record{static_cast<int>(rng() % 500), i};
+        std::vector<Record> expect = v;
+        std::stable_sort(expect.begin(), expect.end(), cmp_key);
+
+        g_fail_allocs = FAIL_ALWAYS;
+        bool threw = false;
+        try { aces::stable_sort(v.begin(), v.end(), cmp_key); } catch (...) { threw = true; }
+        g_fail_allocs = 0;
+
+        check(!threw, "stable_sort 大规模分配失败时不向调用方抛异常");
+        check(v == expect, "stable_sort 大规模分配失败后仍稳定且正确（降级到零分配路径）");
+    }
+
+    // 6) 大规模稳定语义：近有序与重复值数据必须保持相等元素的原下标顺序
+    {
+        const int n = 300000;
+        for (int mode : {1, 2, 4}) {
+            std::vector<std::pair<int, int>> v;
+            v.reserve(static_cast<std::size_t>(n));
+            const std::vector<int> keys = make_shape_keys(mode, n, rng, 64);
+            for (int i = 0; i < n; ++i) v.emplace_back(keys[static_cast<std::size_t>(i)], i);
+            aces::stable_sort(v.begin(), v.end(),
+                              [](const std::pair<int, int>& a, const std::pair<int, int>& b) {
+                                  return a.first < b.first;
+                              });
+            check(stable_sorted(v), "stable_sort 大规模稳定 (shape=" + std::to_string(mode) + ")");
+        }
     }
 }
 
@@ -702,6 +1062,20 @@ void test_robustness() {
     }
 }
 
+// 并行接口的「形态 × 类型」矩阵：不稳定与稳定两条路线都要覆盖
+template <typename T, typename Comp>
+void run_parallel_type_case(const std::vector<int>& keys, Comp comp, const std::string& label) {
+    std::vector<T> input = build_typed<T>(keys);
+
+    std::vector<T> a = input;
+    aces::parallel_sort(a.begin(), a.end(), comp);
+    check_sorted_result(a, input, comp, label + " parallel_sort");
+
+    std::vector<T> s = input;
+    aces::parallel_stable_sort(s.begin(), s.end(), comp);
+    check_stable_result(s, input, comp, label + " parallel_stable_sort");
+}
+
 // ==================== 并行接口：parallel_sort / parallel_stable_sort ====================
 // 覆盖：分块排序 + 归并树的正确性、稳定语义、线程数收敛、小数组串行回落、
 // 非连续区间回落、分配失败降级、比较器异常从工作线程传播回调用方。
@@ -906,8 +1280,7 @@ void test_parallel() {
         try { aces::parallel_sort(v.begin(), v.end(), boom); }
         catch (const std::runtime_error&) { threw = true; }
         check(threw, "parallel_sort：工作线程中抛出的比较器异常传播到调用方");
-        check(std::is_permutation(v.begin(), v.end(), original.begin(), original.end()),
-              "parallel_sort：异常后元素集合不变");
+        check(permutation_of(v, original), "parallel_sort：异常后元素集合不变");
     }
     {
         std::vector<int> v = make_random(200000);
@@ -921,8 +1294,135 @@ void test_parallel() {
         try { aces::parallel_stable_sort(v.begin(), v.end(), boom); }
         catch (const std::runtime_error&) { threw = true; }
         check(threw, "parallel_stable_sort：工作线程中抛出的比较器异常传播到调用方");
-        check(std::is_permutation(v.begin(), v.end(), original.begin(), original.end()),
-              "parallel_stable_sort：异常后元素集合不变");
+        check(permutation_of(v, original), "parallel_stable_sort：异常后元素集合不变");
+    }
+
+    // ---- 9. 形态 × 类型矩阵：并行基数、分块归并、自然 run 归并三条路线都走到 ----
+    {
+        auto record_comp = [](const Record& a, const Record& b) { return a.key < b.key; };
+        auto low_byte_comp = [](int a, int b) { return (a & 0xFF) < (b & 0xFF); };
+
+        for (int mode = 0; mode < 5; ++mode) {
+            const std::vector<int> keys = make_shape_keys(mode, n, rng, 1000000);
+            const std::string shape = " shape=" + std::to_string(mode);
+            run_parallel_type_case<int>(keys, std::less<>{}, "int/less" + shape);
+            run_parallel_type_case<long long>(keys, std::less<>{}, "long long/less" + shape);
+            run_parallel_type_case<double>(keys, std::less<>{}, "double/less" + shape);
+            run_parallel_type_case<std::string>(keys, std::less<>{}, "string/less" + shape);
+            run_parallel_type_case<Record>(keys, record_comp, "Record/按key" + shape);
+            run_parallel_type_case<int>(keys, std::greater<>{}, "int/greater" + shape);
+            run_parallel_type_case<int>(keys, low_byte_comp, "int/低8位" + shape);
+        }
+    }
+
+    // ---- 10. 自然 run 路线专项：显式线程数、缓冲分配失败、比较器异常 ----
+    {
+        const int m = n / 2;
+        std::vector<int> po(n);
+        for (int i = 0; i < m; ++i) po[i] = i;
+        for (int i = m; i < n; ++i) po[i] = n - 1 - i;
+        const std::vector<int> expect = reference(po);
+
+        for (std::size_t th : {std::size_t(3), std::size_t(7)}) {
+            std::vector<int> v = po;
+            aces::parallel_sort(v.begin(), v.end(), std::less<>{}, th);
+            check(v == expect, "parallel_sort pipe organ（threads=" + std::to_string(th) + "）");
+            v = po;
+            aces::parallel_stable_sort(v.begin(), v.end(), std::less<>{}, th);
+            check(v == expect, "parallel_stable_sort pipe organ（threads=" + std::to_string(th) + "）");
+        }
+
+        // 归并缓冲申请不到：回落串行，不向调用方抛异常
+        for (int api = 0; api < 2; ++api) {
+            std::vector<int> v = po;
+            g_fail_allocs = FAIL_ALWAYS;
+            bool threw = false;
+            try {
+                if (api == 0) aces::parallel_sort(v.begin(), v.end());
+                else          aces::parallel_stable_sort(v.begin(), v.end());
+            } catch (...) { threw = true; }
+            g_fail_allocs = 0;
+            check(!threw, std::string("pipe organ 分配失败不抛异常（") +
+                              (api == 0 ? "parallel_sort" : "parallel_stable_sort") + "）");
+            check(v == expect, std::string("pipe organ 分配失败后结果正确（") +
+                                   (api == 0 ? "parallel_sort" : "parallel_stable_sort") + "）");
+        }
+
+        // 自然 run 归并过程中比较器抛异常：必须传播回调用方，元素集合不变
+        {
+            std::vector<int> v = po;
+            const std::vector<int> original = v;
+            int budget = 5000;
+            auto boom = [&budget](int a, int b) {
+                if (budget-- <= 0) throw std::runtime_error("comparator boom");
+                return a < b;
+            };
+            bool threw = false;
+            try { aces::parallel_stable_sort(v.begin(), v.end(), boom); }
+            catch (const std::runtime_error&) { threw = true; }
+            check(threw, "pipe organ：比较器异常从工作线程传播到调用方");
+            check(permutation_of(v, original), "pipe organ：异常后元素集合不变");
+        }
+    }
+
+    // ---- 11. 基数路线专项：缓冲分配失败时降级到串行，不抛异常 ----
+    {
+        std::vector<int> v = make_random(n);
+        const std::vector<int> expect = reference(v);
+        g_fail_allocs = FAIL_ALWAYS;
+        bool threw = false;
+        try { aces::parallel_sort(v.begin(), v.end()); } catch (...) { threw = true; }
+        g_fail_allocs = 0;
+        check(!threw, "parallel_sort（基数路线）：缓冲分配失败不抛异常");
+        check(v == expect, "parallel_sort（基数路线）：分配失败后结果正确");
+    }
+
+    // ---- 12. 其余形态：高度有序 0.1% / 锯齿 / 扰动 pipe organ ----
+    {
+        for (int mode : {5, 6}) {
+            const std::vector<int> base = make_shape_keys(mode, n, rng, 1000000);
+            const std::vector<int> expect = reference(base);
+            const std::string tag = " (shape=" + std::to_string(mode) + ")";
+            std::vector<int> v = base;
+            aces::parallel_sort(v.begin(), v.end());
+            check(v == expect, "parallel_sort" + tag);
+            v = base;
+            aces::parallel_stable_sort(v.begin(), v.end());
+            check(v == expect, "parallel_stable_sort" + tag);
+        }
+
+        const int m = n / 2;
+        std::vector<int> base(n);
+        for (int i = 0; i < m; ++i) base[i] = i;
+        for (int i = m; i < n; ++i) base[i] = n - 1 - i;
+        for (int swaps : {n / 1000, n / 100}) {
+            std::vector<int> po = base;
+            for (int k = 0; k < swaps; ++k) {
+                std::swap(po[rng() % po.size()], po[rng() % po.size()]);
+            }
+            std::vector<int> expect = reference(po);
+            std::vector<int> v = po;
+            aces::parallel_sort(v.begin(), v.end());
+            check(v == expect, "parallel_sort 扰动 pipe organ（" + std::to_string(swaps) + " 次交换）");
+            v = po;
+            aces::parallel_stable_sort(v.begin(), v.end());
+            check(v == expect, "parallel_stable_sort 扰动 pipe organ（" + std::to_string(swaps) + " 次交换）");
+        }
+    }
+
+    // ---- 13. 空区间 / 单元素 / 极短区间：入口不得解引用空指针 ----
+    {
+        for (int size : {0, 1, 2, 3, 16, 17}) {
+            const std::vector<int> base = make_random(size);
+            const std::vector<int> expect = reference(base);
+            const std::string tag = " (n=" + std::to_string(size) + ")";
+            std::vector<int> v = base;
+            aces::parallel_sort(v.begin(), v.end());
+            check(v == expect, "parallel_sort 空/极短区间" + tag);
+            v = base;
+            aces::parallel_stable_sort(v.begin(), v.end());
+            check(v == expect, "parallel_stable_sort 空/极短区间" + tag);
+        }
     }
 }
 
@@ -1005,6 +1505,26 @@ void test_ranges_and_pmr() {
         std::sort(eb.begin(), eb.end());
         aces::stable_sort_inplace(b, std::size_t{0});
         check(b == eb, "ranges：stable_sort_inplace(range, buffer_bytes) 正确");
+
+        // 其余 ranges 重载：默认排序、降序、默认原地
+        std::vector<int> c(2000);
+        for (auto& x : c) x = static_cast<int>(rng() % 1000);
+        std::vector<int> ec = c;
+        std::sort(ec.begin(), ec.end(), std::greater<>{});
+        aces::sort(c, std::greater<>{});
+        check(c == ec, "ranges：sort(range, greater<>) 正确");
+
+        std::vector<int> d(2000);
+        for (auto& x : d) x = static_cast<int>(rng() % 1000);
+        std::vector<int> ed = d;
+        std::sort(ed.begin(), ed.end());
+        aces::stable_sort(d);
+        check(d == ed, "ranges：stable_sort(range) 使用默认比较器");
+
+        std::vector<int> f = ed;
+        std::reverse(f.begin(), f.end());
+        aces::stable_sort_inplace(f);
+        check(f == ed, "ranges：stable_sort_inplace(range) 正确");
     }
 #endif
 
@@ -1025,6 +1545,8 @@ int main() {
     test_stable_inplace();
     test_stable_radix();
     test_types_and_comparators();
+    test_stable_matrix();
+    test_stable_routes();
     test_antiqsort();
     test_selection();
     test_fuzz();
