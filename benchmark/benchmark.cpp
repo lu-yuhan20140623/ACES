@@ -204,7 +204,7 @@ double measure_us(const std::vector<T>& original, BenchFunc func, int runs, int 
         }
     }
 
-    const int sample_count = std::max(runs, 1);
+    const int sample_count = std::max(runs, 3);
     const size_t elem_bytes = sizeof(T) > 0 ? sizeof(T) : 1;
     const size_t n = std::max<size_t>(original.size(), 1);
     const size_t max_copies = std::min(MAX_COPIES,
@@ -212,11 +212,13 @@ double measure_us(const std::vector<T>& original, BenchFunc func, int runs, int 
 
     size_t copies = 1;
     for (;;) {
+        // 一批拷贝只分配一次；每次采样用赋值（同尺寸、不再分配）复位数据。
+        // 这样计时区间内没有分配器与缺页噪声，小规模读数才稳定。
+        std::vector<std::vector<T>> pool(copies, original);
         std::vector<double> samples;
         samples.reserve((size_t)sample_count);
         for (int i = 0; i < sample_count; ++i) {
-            // 每次采样都用一批全新的未排序拷贝：复用会退化成「对已排好的数据再排一遍」
-            std::vector<std::vector<T>> pool(copies, original);   // 拷贝在计时之外
+            for (auto& v : pool) v = original;   // 复位在计时之外
             auto start = Clock::now();
             for (auto& v : pool) {
                 func(v);

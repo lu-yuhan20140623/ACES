@@ -93,8 +93,8 @@
 // ==================== Version ====================
 #define ACES_VERSION_MAJOR   1
 #define ACES_VERSION_MINOR   24
-#define ACES_VERSION_PATCH    4
-#define ACES_VERSION_STRING "1.24.4"
+#define ACES_VERSION_PATCH    5
+#define ACES_VERSION_STRING "1.24.5"
 #define ACES_BUILD_DATE      __DATE__
 
 namespace aces {
@@ -1039,6 +1039,23 @@ bool run_structure_gate(ValueType* base, int n, int max_runs, Compare comp) {
     return true;
 }
 
+// run_structure_gate 的采样版：按固定步长扫描，O(n / stride) 内区分「极少数长 run」
+// （pipe organ）与「碎 run」（扰动 pipe organ）。用于并行入口的前置判断——完整扫描
+// 10M 元素的代价（~4 ms）在 pipe organ 这种 O(n) 路径上占比过高。
+template <typename ValueType, typename Compare>
+bool run_structure_gate_sampled(ValueType* base, int n, int max_runs, Compare comp) {
+    const int stride = 256;
+    int runs = 1;
+    int prev = -1;
+    for (int i = stride; i < n; i += stride) {
+        const int dir = comp(base[i], base[i - stride]) ? 1 : 0;
+        if (prev >= 0 && dir != prev) ++runs;
+        prev = dir;
+        if (runs > max_runs) return false;
+    }
+    return true;
+}
+
 // ==================== 11d. In-place stable merge sort ====================
 //
 // 两种运行方式，语义相同：
@@ -1528,6 +1545,9 @@ int sampled_radix_passes(const T* base, int n) {
 
 inline constexpr int PARALLEL_MERGE_LEAF = 1 << 14;
 
+// 稳定接口的并行 run 归并最小规模：低于该值时串行的 O(n) 快路径更快
+inline constexpr std::ptrdiff_t PARALLEL_RUN_MERGE_MIN_N = 4000000;
+
 template <typename T>
 struct MergeTask {
     T* a0; T* a1;
@@ -1694,8 +1714,13 @@ void parallel_stable_sort_impl(Iterator first, Iterator last, Compare comp,
 
     // 极少数长 run 结构（pipe organ 这类）：提取自然 run 后直接在 run 列表上并行归并。
     // 长 run 不被切开；轮数由真实 run 数决定，单对 run 内部再按二分切分任务。
+    // 小规模时并行拆分的调度与整块缓冲搬运收不回来，直接走串行的 O(n) 快路径。
     if (looks_like_pipe_organ(first, n, comp) &&
-        run_structure_gate(base, n, threads * 2, comp)) {
+        run_structure_gate_sampled(base, n, threads * 2, comp)) {
+        if (n < PARALLEL_RUN_MERGE_MIN_N) {
+            stable_sort_impl(first, last, comp);
+            return;
+        }
         std::vector<int> run_ends;
         std::unique_ptr<ValueType[]> run_buffer;
         try {
@@ -1772,6 +1797,20 @@ void parallel_sort_impl(Iterator first, Iterator last, Compare comp,
     if (n <= 1) return;
     if (n < PARALLEL_MIN_SIZE) { sort_impl(first, last, comp); return; }
 
+    int threads = resolve_parallel_threads(requested_threads, n);
+    using ValueType = typename std::iterator_traits<Iterator>::value_type;
+    ValueType* base = std::addressof(*first);
+
+    // 长 run 数据（pipe organ 等）：串行实现已有「反向 + 原地归并」的 O(n) 专用路径，
+    // 实测比并行拆分（整块缓冲 + 线程调度）更快，因此这里直接交回串行。
+    // 该判断放在 already_sorted 之前：pipe organ 的首次逆序在 n/2 处，
+    // already_sorted 会白扫半程，而这里的判定只需要常数级采样 + n/64 的 run 计数。
+    if (looks_like_pipe_organ(first, n, comp) &&
+        run_structure_gate_sampled(base, n, threads > 0 ? threads * 2 : 4, comp)) {
+        sort_impl(first, last, comp);
+        return;
+    }
+
     if (already_sorted(first, last, comp)) return;
     const double descents = sampled_descent_ratio(first, n, comp);
     if (descents > 0.999 && strictly_descending(first, last, comp)) {
@@ -1779,33 +1818,7 @@ void parallel_sort_impl(Iterator first, Iterator last, Compare comp,
         return;
     }
 
-    int threads = resolve_parallel_threads(requested_threads, n);
     if (threads <= 1) { sort_impl(first, last, comp); return; }
-
-    using ValueType = typename std::iterator_traits<Iterator>::value_type;
-    ValueType* base = std::addressof(*first);
-
-    // 同上：长 run 数据走自然 run 列表的并行归并（长 run 不被切开）
-    if (looks_like_pipe_organ(first, n, comp) &&
-        run_structure_gate(base, n, threads * 2, comp)) {
-        std::vector<int> run_ends;
-        std::unique_ptr<ValueType[]> run_buffer;
-        try {
-            detect_stable_runs(base, n, run_ends, comp);
-            if (run_ends.size() > 1) {
-                run_buffer.reset(new ValueType[static_cast<std::size_t>(n)]);
-            }
-        } catch (const std::bad_alloc&) {
-            sort_impl(first, last, comp);
-            return;
-        } catch (const std::length_error&) {
-            sort_impl(first, last, comp);
-            return;
-        }
-        if (run_ends.size() <= 1) return;
-        parallel_merge_run_list(base, n, run_buffer.get(), run_ends, threads, comp);
-        return;
-    }
 
     std::unique_ptr<ValueType[]> scratch;
     try {
