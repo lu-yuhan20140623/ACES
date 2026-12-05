@@ -10,6 +10,8 @@
  *                                           另有 std::pmr::memory_resource* 版本（缓冲来自该资源）
  *   partial_sort(first, mid, last [, comp]) — heap-based, unstable
  *   nth_element(first, nth, last [, comp])  — introselect, unstable
+ *   parallel_sort(first, last [, comp [, threads]])        — 多线程不稳定排序
+ *   parallel_stable_sort(first, last [, comp [, threads]]) — 多线程稳定排序
  *   release_buffer<T>()                   — free thread-local buffer memory
  *   version()                             — version string
  *
@@ -37,6 +39,13 @@
  * stable_sort_inplace():
  *   默认最多 64 KB 小缓冲：任一侧能整段装进缓冲就线性归并，否则对半旋转递归；
  *   显式传 buffer_bytes = 0 时不分配内存，退化为纯旋转版（O(n log²n)）
+ *
+ * parallel_sort() / parallel_stable_sort() routing:
+ *   规模 < PARALLEL_MIN_SIZE(256K) 或线程数收敛到 1 → 串行实现
+ *   已升序 → 返回 ｜ 严格递减 → reverse
+ *   pipe organ 类长 run 结构（采样 + run 计数确认）→ 交回串行形态识别
+ *   无结构 + 整型默认 less → 并行 LSD 基数排序（每趟分片统计 + 分片散射）
+ *   其余 → 分块各自串行排序 + 并行归并树（⌈log₂p⌉ 轮，ping-pong）
  *
  * Requirements on value type T:
  *   - random-access iterators (enforced via static_assert)
@@ -68,6 +77,9 @@
 #include <new>
 #include <stdexcept>
 #include <functional>
+#include <thread>
+#include <mutex>
+#include <exception>
 
 #if __cplusplus >= 202002L
 #include <ranges>
@@ -79,9 +91,9 @@
 
 // ==================== Version ====================
 #define ACES_VERSION_MAJOR   1
-#define ACES_VERSION_MINOR   22
+#define ACES_VERSION_MINOR   23
 #define ACES_VERSION_PATCH    0
-#define ACES_VERSION_STRING "1.22.0"
+#define ACES_VERSION_STRING "1.23.0"
 #define ACES_BUILD_DATE      __DATE__
 
 namespace aces {
@@ -98,6 +110,13 @@ inline constexpr int NINETHER_THRESHOLD          = 128;
 inline constexpr int CHECK_LIMIT                 = 200;
 inline constexpr int TREND_THRESHOLD             = 50;
 inline constexpr int HIGH_ORDER_THRESHOLD         = 80;
+
+// 并行接口的规模门槛：低于 PARALLEL_MIN_SIZE 直接走串行实现（线程创建与归并树
+// 的固定开销在小数组上得不偿失）；每个工作线程至少分到 PARALLEL_MIN_CHUNK 个元素，
+// 线程数随规模收敛，避免「线程创建 2 ms、排序 1 ms」的倒挂。
+inline constexpr int PARALLEL_MIN_SIZE            = 1 << 18;
+inline constexpr int PARALLEL_MIN_CHUNK           = 1 << 17;
+inline constexpr int PARALLEL_MAX_THREADS         = 64;
 
 namespace detail {
 
@@ -1311,6 +1330,388 @@ void stable_sort_impl(Iterator first, Iterator last, Compare comp) {
     stable_merge_attempt(&*first, n, buffer, comp, false);
 }
 
+// ==================== 12. Parallel sort (chunk sort + merge tree) ====================
+//
+// 结构：把区间切成 p 段，每个线程用**串行最优路径**（pdqsort / 基数排序 / 自然 run
+// 归并）排好自己那段，再在 p 段之间做 ⌈log₂p⌉ 轮两两归并。每轮内的各对归并读写
+// 互不重叠，可以直接并行，因此不需要锁，也不需要线程池常驻。
+//
+// 为什么是归并树而不是并行快排：
+//   - 归并树复用已有的稳定归并（相等先取左），stable / unstable 共用同一套骨架；
+//   - 分块排序与归并都是顺序访存，对缓存和预取友好；
+//   - 每轮 2n 次访存（ping-pong），轮数只有 log₂p，p=8 时归并本身的开销远小于
+//     每个线程各自的排序开销。
+//
+// 稳定性：分块内保持稳定，归并使用「相等先取左」，因此整体稳定。
+
+inline int resolve_parallel_threads(std::size_t requested, int n) {
+    int hw = static_cast<int>(std::thread::hardware_concurrency());
+    if (hw <= 0) hw = 1;
+    int threads = (requested == 0)
+        ? hw
+        : static_cast<int>(std::min<std::size_t>(requested,
+                                                 static_cast<std::size_t>(PARALLEL_MAX_THREADS)));
+    if (threads < 1) threads = 1;
+    if (threads > PARALLEL_MAX_THREADS) threads = PARALLEL_MAX_THREADS;
+
+    // 每个线程至少要有 PARALLEL_MIN_CHUNK 个元素，否则线程开销盖过收益
+    int by_work = n / PARALLEL_MIN_CHUNK;
+    if (by_work < 1) by_work = 1;
+    if (threads > by_work) threads = by_work;
+    return threads;
+}
+
+// run_parallel_tasks: 把 [0, task_count) 的编号分片交给最多 threads 个线程执行。
+// 主线程也承担一份。工作函数抛出的异常被捕获，join 之后在调用线程重新抛出，
+// 与串行接口「比较器异常原样传播」的契约保持一致。线程创建失败时，未启动的分片
+// 由主线程顺序补完，保证结果正确（只损失并行度）。
+template <typename Fn>
+void run_parallel_tasks(int task_count, int threads, Fn&& fn) {
+    if (task_count <= 0) return;
+
+    std::exception_ptr first_error;
+    std::mutex error_mutex;
+
+    auto guarded = [&](int index) noexcept {
+        try {
+            fn(index);
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(error_mutex);
+            if (!first_error) first_error = std::current_exception();
+        }
+    };
+
+    int workers = std::min(threads, task_count);
+    if (workers <= 1) {
+        for (int i = 0; i < task_count; ++i) guarded(i);
+        if (first_error) std::rethrow_exception(first_error);
+        return;
+    }
+
+    std::vector<std::thread> pool;
+    pool.reserve(static_cast<std::size_t>(workers - 1));
+    int started = 0;
+    for (int w = 1; w < workers; ++w) {
+        try {
+            pool.emplace_back([&, w] {
+                for (int i = w; i < task_count; i += workers) guarded(i);
+            });
+            ++started;
+        } catch (...) {
+            break;   // 线程创建失败：剩余分片由主线程补完
+        }
+    }
+
+    for (int i = 0; i < task_count; i += workers) guarded(i);
+    for (int w = started + 1; w < workers; ++w) {
+        for (int i = w; i < task_count; i += workers) guarded(i);
+    }
+    for (auto& t : pool) t.join();
+
+    if (first_error) std::rethrow_exception(first_error);
+}
+
+// parallel_radix_sort_stable: 并行 LSD 基数排序（整型键专用，稳定）。
+// 每一趟分三步：
+//   1. 各线程统计自己分片内每个桶的计数（一遍读）；
+//   2. 汇总出每趟的桶起始位置，并把每个线程的桶起点换算成「全局起点 + 前面分片之和」；
+//   3. 各线程把自己的分片按桶散射到 dst（一遍读 + 一遍写）。
+// 线程内从左到右散射、线程间按分片顺序排位，因此同键元素保持原始相对顺序。
+// 所有趟共用一份 counts[threads][RADIX_SIZE]，每趟重新统计（散射后元素已跨分片）。
+template <typename T>
+void parallel_radix_sort_stable(T* base, int n, T* buffer, int threads) {
+    constexpr int TOTAL_BITS = sizeof(T) * 8;
+    constexpr int RADIX_BITS = (TOTAL_BITS <= 32) ? 11 : 8;
+    constexpr int RADIX_SIZE = 1 << RADIX_BITS;
+    constexpr int MASK       = RADIX_SIZE - 1;
+    constexpr int PASSES     = (TOTAL_BITS + RADIX_BITS - 1) / RADIX_BITS;
+
+    // 分片边界：尽量均分，保证每个线程的元素数接近 n / threads
+    std::vector<int> start(static_cast<std::size_t>(threads) + 1);
+    for (int w = 0; w <= threads; ++w) {
+        start[w] = static_cast<int>(static_cast<long long>(n) * w / threads);
+    }
+
+    const std::size_t slots = static_cast<std::size_t>(threads) * RADIX_SIZE;
+    std::vector<int> counts(slots, 0);
+    std::vector<int> bucket_start(RADIX_SIZE, 0);
+    std::vector<int> running(RADIX_SIZE, 0);
+
+    T* src = base;
+    T* dst = buffer;
+    for (int d = 0; d < PASSES; ++d) {
+        const int shift = d * RADIX_BITS;
+
+        // 1. 各线程统计本地直方图
+        run_parallel_tasks(threads, threads, [&](int w) {
+            int* cnt = counts.data() + static_cast<std::size_t>(w) * RADIX_SIZE;
+            std::memset(cnt, 0, sizeof(int) * RADIX_SIZE);
+            for (int i = start[w]; i < start[w + 1]; ++i) {
+                ++cnt[(radix_key(src[i]) >> shift) & MASK];
+            }
+        });
+
+        // 2. 汇总：该位无区分度时整趟跳过（值域极窄的重复数据常见）
+        int occupied = 0;
+        for (int b = 0; b < RADIX_SIZE; ++b) {
+            int sum = 0;
+            for (int w = 0; w < threads; ++w) {
+                sum += counts[static_cast<std::size_t>(w) * RADIX_SIZE + b];
+            }
+            bucket_start[b] = sum;
+            if (sum != 0) ++occupied;
+        }
+        if (occupied <= 1) continue;
+
+        int sum = 0;
+        for (int b = 0; b < RADIX_SIZE; ++b) {
+            const int total = bucket_start[b];
+            bucket_start[b] = sum;   // 该桶在 dst 中的全局起点
+            sum += total;
+        }
+        running = bucket_start;
+        for (int w = 0; w < threads; ++w) {
+            int* cnt = counts.data() + static_cast<std::size_t>(w) * RADIX_SIZE;
+            for (int b = 0; b < RADIX_SIZE; ++b) {
+                const int c = cnt[b];
+                cnt[b] = running[b];   // 该线程在这个桶里的写起点
+                running[b] += c;
+            }
+        }
+
+        // 3. 各线程散射自己的分片
+        run_parallel_tasks(threads, threads, [&](int w) {
+            int* pos = counts.data() + static_cast<std::size_t>(w) * RADIX_SIZE;
+            for (int i = start[w]; i < start[w + 1]; ++i) {
+                const int b = (radix_key(src[i]) >> shift) & MASK;
+                dst[pos[b]++] = src[i];
+            }
+        });
+
+        std::swap(src, dst);
+    }
+    if (src != base) std::move(src, src + n, base);
+}
+
+// sampled_radix_passes: 采样估计真正需要做的基数趟数。值域很窄（大量重复值）时高位
+// 数字的桶全落在同一格、整趟被跳过，串行基数排序实际只做 1 趟，已经贴着内存带宽上限；
+// 此时并行的线程创建与分片统计只会倒挂，交回串行更划算。
+template <typename T>
+int sampled_radix_passes(const T* base, int n) {
+    using U = typename std::make_unsigned<T>::type;
+    constexpr int RADIX_BITS = (sizeof(T) * 8 <= 32) ? 11 : 8;
+
+    const int samples = std::min(n, 1024);
+    const int stride  = std::max(1, n / samples);
+    U mn = radix_key(base[0]);
+    U mx = mn;
+    for (int i = stride; i < n; i += stride) {
+        const U k = radix_key(base[i]);
+        if (k < mn) mn = k;
+        if (k > mx) mx = k;
+    }
+    U span = static_cast<U>(mx - mn);
+    int bits = 0;
+    while (span != 0) { ++bits; span = static_cast<U>(span >> 1); }
+    return (bits + RADIX_BITS - 1) / RADIX_BITS;
+}
+
+// parallel_merge_level: 把 src 上由 in_bounds 描述的若干有序 run 两两归并到 dst。
+// 各对 run 的目标区间互不相交，按 pair 编号并行即可。末尾落单的 run 直接整段搬运。
+template <typename ValueType, typename Compare>
+void parallel_merge_level(ValueType* src, ValueType* dst,
+                          const std::vector<int>& in_bounds,
+                          std::vector<int>& out_bounds,
+                          bool gallop, int threads, Compare comp) {
+    const int runs  = static_cast<int>(in_bounds.size()) - 1;
+    const int pairs = (runs + 1) / 2;
+
+    out_bounds.clear();
+    out_bounds.reserve(static_cast<std::size_t>(pairs) + 1);
+    out_bounds.push_back(0);
+    for (int p = 0; p < pairs; ++p) {
+        out_bounds.push_back(in_bounds[std::min(2 * p + 2, runs)]);
+    }
+
+    run_parallel_tasks(pairs, threads, [&](int p) {
+        const int lo = in_bounds[2 * p];
+        const int hi = in_bounds[std::min(2 * p + 2, runs)];
+        if (2 * p + 1 < runs) {
+            merge_run(src + lo, src + in_bounds[2 * p + 1], src + hi, dst + lo, gallop, comp);
+        } else {
+            std::move(src + lo, src + hi, dst + lo);
+        }
+    });
+}
+
+// parallel_merge_tree: 反复归并直到只剩一个 run；源/目标在 base 与 buffer 间交替，
+// 因此每轮只有 2n 次访存，总共 ⌈log₂p⌉ 轮。结束时若数据停在 buffer，整体搬回 base。
+template <typename ValueType, typename Compare>
+void parallel_merge_tree(ValueType* base, int n, ValueType* buffer,
+                         std::vector<int>& bounds, bool gallop,
+                         int threads, Compare comp) {
+    ValueType* src = base;
+    ValueType* dst = buffer;
+    std::vector<int> next_bounds;
+
+    while (static_cast<int>(bounds.size()) > 2) {
+        parallel_merge_level(src, dst, bounds, next_bounds, gallop, threads, comp);
+        std::swap(src, dst);
+        bounds.swap(next_bounds);
+    }
+    if (src != base) std::move(src, src + n, base);
+}
+
+// 分块边界：每块至多 chunk 个元素，末块可短
+inline std::vector<int> make_parallel_bounds(int n, int chunk) {
+    std::vector<int> bounds;
+    bounds.reserve(static_cast<std::size_t>(n / chunk) + 2);
+    for (int b = 0; b < n; b += chunk) bounds.push_back(b);
+    bounds.push_back(n);
+    return bounds;
+}
+
+template <typename Iterator, typename Compare>
+void parallel_stable_sort_impl(Iterator first, Iterator last, Compare comp,
+                               std::size_t requested_threads) {
+    int n = static_cast<int>(last - first);
+    if (n <= 1) return;
+    if (n < PARALLEL_MIN_SIZE) { stable_sort_impl(first, last, comp); return; }
+
+    // 与串行版一致的两条廉价快路径，避免为「本来就排好」的数据启动线程
+    if (already_sorted(first, last, comp)) return;
+    const double descents = sampled_descent_ratio(first, n, comp);
+    if (descents > 0.999 && strictly_descending(first, last, comp)) {
+        std::reverse(first, last);
+        return;
+    }
+
+    int threads = resolve_parallel_threads(requested_threads, n);
+    if (threads <= 1) { stable_sort_impl(first, last, comp); return; }
+
+    using ValueType = typename std::iterator_traits<Iterator>::value_type;
+    ValueType* base = std::addressof(*first);
+
+    // 极少数长 run 结构（pipe organ 这类）：串行自然归并每轮已是 2n 访存、轮数极少，
+    // 并行的分块 + ⌈log₂p⌉ 轮归并只会更慢，直接交回串行实现。
+    // 先用 O(1) 的 pipe organ 采样做候选，再用真实 run 计数确认——扰动 pipe organ
+    // 的 run 数远超阈值，仍会走并行归并。
+    if (looks_like_pipe_organ(first, n, comp) &&
+        run_structure_gate(base, n, threads * 2, comp)) {
+        stable_sort_impl(first, last, comp);
+        return;
+    }
+
+    // 无结构（随机 / 重复密集 / 锯齿）+ 整型默认 less：并行 LSD 基数排序。
+    // 比较类归并在这些数据上没有形态可利用，基数排序每趟只有顺序访存，最适合并行。
+    // 例外：值域很窄时串行只做 1 趟、已贴着带宽上限，并行的开销收不回来，交回串行。
+    bool use_parallel_radix = false;
+    if constexpr (use_stable_radix<ValueType, Compare>::value) {
+        if (descents >= 0.125) {
+            if (sampled_radix_passes(base, n) <= 1) {
+                stable_sort_impl(first, last, comp);
+                return;
+            }
+            use_parallel_radix = true;
+        }
+    }
+
+    std::unique_ptr<ValueType[]> scratch;
+    try {
+        scratch.reset(new ValueType[static_cast<std::size_t>(n)]);
+    } catch (const std::bad_alloc&) {
+        stable_sort_impl(first, last, comp);
+        return;
+    } catch (const std::length_error&) {
+        stable_sort_impl(first, last, comp);
+        return;
+    }
+    ValueType* buffer = scratch.get();
+
+    if (use_parallel_radix) {
+        if constexpr (use_stable_radix<ValueType, Compare>::value) {
+            parallel_radix_sort_stable(base, n, buffer, threads);
+            return;
+        }
+    }
+
+    // 有结构 / 非整型：分块各自做串行稳定排序，再做并行归并树。
+    // 结构信号必须在分块排序之前采样：排完之后每块内部都成了长 run，信号失效。
+    const bool gallop = descents < 0.30;
+    const int chunk = (n + threads - 1) / threads;
+    std::vector<int> bounds = make_parallel_bounds(n, chunk);
+    const int chunks = static_cast<int>(bounds.size()) - 1;
+
+    run_parallel_tasks(chunks, threads, [&](int i) {
+        // 每个工作线程是全新的 thread_local 上下文；guard 让比较器内的重入调用
+        // 回落 std 实现，不会复用本线程正在使用的缓冲
+        sort_depth_guard guard;
+        stable_sort_impl(base + bounds[i], base + bounds[i + 1], comp);
+    });
+
+    if (chunks > 1) parallel_merge_tree(base, n, buffer, bounds, gallop, threads, comp);
+}
+
+template <typename Iterator, typename Compare>
+void parallel_sort_impl(Iterator first, Iterator last, Compare comp,
+                        std::size_t requested_threads) {
+    int n = static_cast<int>(last - first);
+    if (n <= 1) return;
+    if (n < PARALLEL_MIN_SIZE) { sort_impl(first, last, comp); return; }
+
+    if (already_sorted(first, last, comp)) return;
+    const double descents = sampled_descent_ratio(first, n, comp);
+    if (descents > 0.999 && strictly_descending(first, last, comp)) {
+        std::reverse(first, last);
+        return;
+    }
+
+    int threads = resolve_parallel_threads(requested_threads, n);
+    if (threads <= 1) { sort_impl(first, last, comp); return; }
+
+    using ValueType = typename std::iterator_traits<Iterator>::value_type;
+    ValueType* base = std::addressof(*first);
+
+    // 同上：长 run 数据交回串行的形态识别 + 自然归并
+    if (looks_like_pipe_organ(first, n, comp) &&
+        run_structure_gate(base, n, threads * 2, comp)) {
+        sort_impl(first, last, comp);
+        return;
+    }
+
+    std::unique_ptr<ValueType[]> scratch;
+    try {
+        scratch.reset(new ValueType[static_cast<std::size_t>(n)]);
+    } catch (const std::bad_alloc&) {
+        sort_impl(first, last, comp);
+        return;
+    } catch (const std::length_error&) {
+        sort_impl(first, last, comp);
+        return;
+    }
+    ValueType* buffer = scratch.get();
+
+    // 无结构的整型键：并行基数排序（不稳定接口同样适用，结果有序即可）
+    if constexpr (use_stable_radix<ValueType, Compare>::value) {
+        if (descents >= 0.125) {
+            parallel_radix_sort_stable(base, n, buffer, threads);
+            return;
+        }
+    }
+
+    const bool gallop = descents < 0.30;
+    const int chunk = (n + threads - 1) / threads;
+    std::vector<int> bounds = make_parallel_bounds(n, chunk);
+    const int chunks = static_cast<int>(bounds.size()) - 1;
+
+    run_parallel_tasks(chunks, threads, [&](int i) {
+        sort_depth_guard guard;
+        sort_impl(base + bounds[i], base + bounds[i + 1], comp);
+    });
+
+    if (chunks > 1) parallel_merge_tree(base, n, buffer, bounds, gallop, threads, comp);
+}
+
 } // namespace detail
 
 // ==================== Public API ====================
@@ -1510,6 +1911,103 @@ void nth_element(Iterator first, Iterator nth, Iterator last, Compare comp) {
 template <typename Iterator>
 void nth_element(Iterator first, Iterator nth, Iterator last) {
     aces::nth_element(first, nth, last, std::less<>{});
+}
+
+// --- parallel_sort (unstable, 多线程) ---
+// 契约与串行接口完全一致：非连续区间 / 超长区间 / 比较器内重入时回落 std::sort。
+// num_threads = 0 表示自动选择（hardware_concurrency，并按数据规模与 PARALLEL_MIN_CHUNK
+// 收敛）。数据规模小于 PARALLEL_MIN_SIZE 时直接走串行实现。
+template <typename Iterator, typename Compare>
+void parallel_sort(Iterator first, Iterator last, Compare comp, std::size_t num_threads) {
+    using T = typename std::iterator_traits<Iterator>::value_type;
+    static_assert(std::is_base_of<std::random_access_iterator_tag,
+                      typename std::iterator_traits<Iterator>::iterator_category>::value,
+                  "aces::parallel_sort requires random-access iterators");
+    static_assert(std::is_nothrow_move_constructible<T>::value,
+                  "aces::parallel_sort requires nothrow-move-constructible T");
+    static_assert(std::is_nothrow_move_assignable<T>::value,
+                  "aces::parallel_sort requires nothrow-move-assignable T");
+    static_assert(std::is_copy_constructible<T>::value && std::is_copy_assignable<T>::value,
+                  "aces::parallel_sort requires copy-constructible and copy-assignable T "
+                  "(pivot sampling copies elements)");
+    static_assert(std::is_default_constructible<T>::value,
+                  "aces::parallel_sort requires default-constructible T (pivot sample array)");
+
+    const std::ptrdiff_t n = last - first;
+    if (detail::sort_depth() != 0
+        || n > static_cast<std::ptrdiff_t>(INT_MAX)
+        || (n > 1 && !detail::is_contiguous(first, last))) {
+        std::sort(first, last, comp);
+        return;
+    }
+    detail::sort_depth_guard guard;
+    detail::parallel_sort_impl(first, last, comp, num_threads);
+}
+
+template <typename Iterator, typename Compare,
+          typename = std::enable_if_t<std::is_invocable_r_v<
+              bool, Compare&, const typename std::iterator_traits<Iterator>::value_type&,
+              const typename std::iterator_traits<Iterator>::value_type&>>>
+void parallel_sort(Iterator first, Iterator last, Compare comp) {
+    aces::parallel_sort(first, last, comp, std::size_t{0});
+}
+
+template <typename Iterator>
+void parallel_sort(Iterator first, Iterator last, std::size_t num_threads) {
+    aces::parallel_sort(first, last, std::less<>{}, num_threads);
+}
+
+template <typename Iterator>
+void parallel_sort(Iterator first, Iterator last) {
+    aces::parallel_sort(first, last, std::less<>{}, std::size_t{0});
+}
+
+// --- parallel_stable_sort (stable, 多线程) ---
+// 稳定语义与 stable_sort 逐元素一致：分块内各自稳定排序，归并时相等元素先取左块。
+// 额外内存：一块 n 元素的归并缓冲（加上各工作线程 ≤ n/p 的 thread_local 缓冲）。
+// 缓冲分配失败时静默回落到串行 stable_sort。
+template <typename Iterator, typename Compare>
+void parallel_stable_sort(Iterator first, Iterator last, Compare comp,
+                          std::size_t num_threads) {
+    using T = typename std::iterator_traits<Iterator>::value_type;
+    static_assert(std::is_base_of<std::random_access_iterator_tag,
+                      typename std::iterator_traits<Iterator>::iterator_category>::value,
+                  "aces::parallel_stable_sort requires random-access iterators");
+    static_assert(std::is_nothrow_move_constructible<T>::value,
+                  "aces::parallel_stable_sort requires nothrow-move-constructible T");
+    static_assert(std::is_nothrow_move_assignable<T>::value,
+                  "aces::parallel_stable_sort requires nothrow-move-assignable T");
+    static_assert(std::is_default_constructible<T>::value,
+                  "aces::parallel_stable_sort requires default-constructible T "
+                  "(temporary buffers)");
+
+    const std::ptrdiff_t n = last - first;
+    if (detail::sort_depth() != 0
+        || n > static_cast<std::ptrdiff_t>(INT_MAX)
+        || (n > 1 && !detail::is_contiguous(first, last))) {
+        std::stable_sort(first, last, comp);
+        return;
+    }
+    detail::sort_depth_guard guard;
+    detail::parallel_stable_sort_impl(first, last, comp, num_threads);
+}
+
+template <typename Iterator, typename Compare,
+          typename = std::enable_if_t<std::is_invocable_r_v<
+              bool, Compare&, const typename std::iterator_traits<Iterator>::value_type&,
+              const typename std::iterator_traits<Iterator>::value_type&>>>
+void parallel_stable_sort(Iterator first, Iterator last, Compare comp) {
+    aces::parallel_stable_sort(first, last, comp, std::size_t{0});
+}
+
+template <typename Iterator>
+void parallel_stable_sort(Iterator first, Iterator last, std::size_t num_threads) {
+    aces::parallel_stable_sort(first, last, std::less<>{}, num_threads);
+}
+
+template <typename Iterator>
+void parallel_stable_sort(Iterator first, Iterator last) {
+    aces::parallel_stable_sort(first, last, std::less<>{}, std::size_t{0});
 }
 
 #if __cplusplus >= 202002L

@@ -12,6 +12,7 @@
 #include "../benchmark/antiqsort.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -46,7 +47,8 @@ static void wait_before_exit() {}
 // 保证分配与释放走同一套底层实现。
 // g_fail_allocs > 0 时按次数注入 std::bad_alloc（SIZE_MAX 表示此后一直失败），
 // 用于验证库在内存耗尽时仍能正确排序。
-static std::size_t g_alloc_count = 0;
+// 计数必须是原子的：并行接口会在工作线程里分配缓冲，非原子自增属于数据竞争
+static std::atomic<std::size_t> g_alloc_count{0};
 static std::size_t g_fail_allocs = 0;
 static const std::size_t FAIL_ALWAYS = (std::numeric_limits<std::size_t>::max)();
 
@@ -700,6 +702,201 @@ void test_robustness() {
     }
 }
 
+// ==================== 并行接口：parallel_sort / parallel_stable_sort ====================
+// 覆盖：分块排序 + 归并树的正确性、稳定语义、线程数收敛、小数组串行回落、
+// 非连续区间回落、分配失败降级、比较器异常从工作线程传播回调用方。
+void test_parallel() {
+    std::cout << "并行接口（分块排序 + 归并树）\n";
+
+    std::mt19937 rng(20261205);
+    const int n = 300000;   // 远高于 PARALLEL_MIN_SIZE，确认真走并行路径
+
+    auto make_random = [&](int size) {
+        std::vector<int> v(size);
+        for (auto& x : v) x = static_cast<int>(rng() % 1000000);
+        return v;
+    };
+    auto reference = [](const std::vector<int>& v) {
+        std::vector<int> e = v;
+        std::sort(e.begin(), e.end());
+        return e;
+    };
+
+    // ---- 1. 不同线程数：1（串行）、2（小并行）、0（自动）结果一致 ----
+    {
+        std::vector<int> data = make_random(n);
+        std::vector<int> expect = reference(data);
+        for (std::size_t threads : {std::size_t(1), std::size_t(2), std::size_t(0)}) {
+            std::vector<int> v = data;
+            aces::parallel_sort(v.begin(), v.end(), std::less<>{}, threads);
+            check(v == expect, "parallel_sort 随机数据（threads=" + std::to_string(threads) + "）");
+
+            v = data;
+            aces::parallel_stable_sort(v.begin(), v.end(), std::less<>{}, threads);
+            check(v == expect, "parallel_stable_sort 随机数据（threads=" + std::to_string(threads) + "）");
+        }
+    }
+
+    // ---- 2. 典型形态：已升序 / 严格逆序 / 近有序 1% / 大量重复 ----
+    {
+        std::vector<int> sorted_data(n);
+        std::iota(sorted_data.begin(), sorted_data.end(), 0);
+
+        std::vector<int> v = sorted_data;
+        aces::parallel_sort(v.begin(), v.end());
+        check(v == sorted_data, "parallel_sort 已升序");
+        v = sorted_data;
+        aces::parallel_stable_sort(v.begin(), v.end());
+        check(v == sorted_data, "parallel_stable_sort 已升序");
+
+        std::vector<int> reversed = sorted_data;
+        std::reverse(reversed.begin(), reversed.end());
+        v = reversed;
+        aces::parallel_sort(v.begin(), v.end());
+        check(v == sorted_data, "parallel_sort 完全逆序");
+        v = reversed;
+        aces::parallel_stable_sort(v.begin(), v.end());
+        check(v == sorted_data, "parallel_stable_sort 完全逆序");
+
+        std::vector<int> almost = sorted_data;
+        for (int k = 0; k < n / 100; ++k) {
+            std::swap(almost[rng() % n], almost[rng() % n]);
+        }
+        std::vector<int> expect = reference(almost);
+        v = almost;
+        aces::parallel_sort(v.begin(), v.end());
+        check(v == expect, "parallel_sort 近有序（1% 交换）");
+        v = almost;
+        aces::parallel_stable_sort(v.begin(), v.end());
+        check(v == expect, "parallel_stable_sort 近有序（1% 交换）");
+
+        std::vector<int> dup(n);
+        for (auto& x : dup) x = static_cast<int>(rng() % 10);
+        expect = reference(dup);
+        v = dup;
+        aces::parallel_sort(v.begin(), v.end());
+        check(v == expect, "parallel_sort 大量重复（10 值）");
+        v = dup;
+        aces::parallel_stable_sort(v.begin(), v.end());
+        check(v == expect, "parallel_stable_sort 大量重复（10 值）");
+    }
+
+    // ---- 3. 稳定语义：key 相同的元素必须保持原下标顺序 ----
+    {
+        const int m = 200000;
+        std::vector<std::pair<int, int>> v;
+        v.reserve(m);
+        for (int i = 0; i < m; ++i) v.emplace_back(static_cast<int>(rng() % 64), i);
+
+        auto by_first = [](const std::pair<int, int>& a, const std::pair<int, int>& b) {
+            return a.first < b.first;
+        };
+        aces::parallel_stable_sort(v.begin(), v.end(), by_first);
+        check(stable_sorted(v), "parallel_stable_sort 保持相等元素相对顺序（20 万元素 / 64 组）");
+
+        aces::parallel_sort(v.begin(), v.end(), by_first);
+        bool ordered = true;
+        for (int i = 1; i < m; ++i) {
+            if (v[i - 1].first > v[i].first) ordered = false;
+        }
+        check(ordered, "parallel_sort 自定义比较器（按 first 排序）");
+    }
+
+    // ---- 4. 非整型值类型与降序比较器 ----
+    {
+        std::vector<std::string> v(60000);
+        for (auto& s : v) s = std::to_string(rng() % 1000);
+        std::vector<std::string> expect = v;
+        std::sort(expect.begin(), expect.end());
+        aces::parallel_sort(v.begin(), v.end());
+        check(v == expect, "parallel_sort 字符串");
+        aces::parallel_stable_sort(v.begin(), v.end());
+        check(v == expect, "parallel_stable_sort 字符串");
+
+        std::vector<int> w = make_random(n);
+        std::vector<int> w_expect = w;
+        std::sort(w_expect.begin(), w_expect.end(), std::greater<>{});
+        aces::parallel_sort(w.begin(), w.end(), std::greater<>{});
+        check(w == w_expect, "parallel_sort greater<>");
+        w = make_random(n);
+        w_expect = w;
+        std::sort(w_expect.begin(), w_expect.end(), std::greater<>{});
+        aces::parallel_stable_sort(w.begin(), w.end(), std::greater<>{});
+        check(w == w_expect, "parallel_stable_sort greater<>");
+    }
+
+    // ---- 5. 小数组 / 线程数超过数据量：回落串行后仍正确 ----
+    {
+        std::vector<int> small = make_random(1000);
+        std::vector<int> expect = reference(small);
+        aces::parallel_sort(small.begin(), small.end());
+        check(small == expect, "parallel_sort 小数组（低于并行门槛）走串行");
+        aces::parallel_stable_sort(small.begin(), small.end());
+        check(small == expect, "parallel_stable_sort 小数组走串行");
+
+        std::vector<int> v = make_random(40000);
+        expect = reference(v);
+        aces::parallel_sort(v.begin(), v.end(), std::less<>{}, std::size_t(1000));
+        check(v == expect, "parallel_sort 请求线程数远超数据量时被收敛");
+    }
+
+    // ---- 6. 非连续区间（deque）：入口回落 std 实现 ----
+    {
+        std::deque<int> d(20000);
+        for (auto& x : d) x = static_cast<int>(rng() % 1000);
+        std::deque<int> expect = d;
+        std::sort(expect.begin(), expect.end());
+        aces::parallel_sort(d.begin(), d.end());
+        check(std::equal(d.begin(), d.end(), expect.begin()), "deque（非连续）parallel_sort 回落 std::sort");
+        aces::parallel_stable_sort(d.begin(), d.end());
+        check(std::equal(d.begin(), d.end(), expect.begin()), "deque（非连续）parallel_stable_sort 回落 std::stable_sort");
+    }
+
+    // ---- 7. 分配失败：并行缓冲申请不到时静默降级，不向调用方抛异常 ----
+    {
+        std::vector<int> v = make_random(40000);
+        std::vector<int> expect = reference(v);
+        g_fail_allocs = FAIL_ALWAYS;
+        bool threw = false;
+        try { aces::parallel_stable_sort(v.begin(), v.end()); } catch (...) { threw = true; }
+        g_fail_allocs = 0;
+        check(!threw, "parallel_stable_sort：缓冲分配失败时不抛异常（降级到串行原地路径）");
+        check(v == expect, "parallel_stable_sort：分配失败后结果仍正确");
+    }
+
+    // ---- 8. 比较器抛异常：必须从工作线程传播回调用方，元素集合不变 ----
+    {
+        std::vector<int> v = make_random(200000);
+        const std::vector<int> original = v;
+        int budget = 20000;   // 足够让多个分块开始比较后再抛
+        auto boom = [&budget](int a, int b) {
+            if (budget-- <= 0) throw std::runtime_error("comparator boom");
+            return a < b;
+        };
+        bool threw = false;
+        try { aces::parallel_sort(v.begin(), v.end(), boom); }
+        catch (const std::runtime_error&) { threw = true; }
+        check(threw, "parallel_sort：工作线程中抛出的比较器异常传播到调用方");
+        check(std::is_permutation(v.begin(), v.end(), original.begin(), original.end()),
+              "parallel_sort：异常后元素集合不变");
+    }
+    {
+        std::vector<int> v = make_random(200000);
+        const std::vector<int> original = v;
+        int budget = 20000;
+        auto boom = [&budget](int a, int b) {
+            if (budget-- <= 0) throw std::runtime_error("comparator boom");
+            return a < b;
+        };
+        bool threw = false;
+        try { aces::parallel_stable_sort(v.begin(), v.end(), boom); }
+        catch (const std::runtime_error&) { threw = true; }
+        check(threw, "parallel_stable_sort：工作线程中抛出的比较器异常传播到调用方");
+        check(std::is_permutation(v.begin(), v.end(), original.begin(), original.end()),
+              "parallel_stable_sort：异常后元素集合不变");
+    }
+}
+
 // ==================== C++20 ranges / 投影 + std::pmr ====================
 // pmr 部分在 C++17 下即可测试；ranges 重载只在 C++20 下参与编译。
 struct counting_resource : std::pmr::memory_resource {
@@ -803,6 +1000,7 @@ int main() {
     test_selection();
     test_fuzz();
     test_robustness();
+    test_parallel();
     test_ranges_and_pmr();
 
     std::cout << "\n共 " << g_checks << " 项检查，失败 " << g_failed << " 项\n";

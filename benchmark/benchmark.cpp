@@ -13,6 +13,7 @@
 #include <cmath>
 #include <functional>
 #include <string>
+#include <thread>
 #include <type_traits>
 
 // ==================== 平台兼容与防优化宏 ====================
@@ -626,6 +627,63 @@ int main(int argc, char** argv) {
             }
         }
         printf("\n");
+
+        // ==================== 2c. parallel：多线程扩展 ====================
+        // 分块排序 + 并行归并树；对照为同一份数据上的串行接口，倍率 = 串行 / 并行。
+        // 小于 PARALLEL_MIN_SIZE 的规模由接口内部回落串行，倍率应接近 1。
+        {
+            unsigned hw = std::thread::hardware_concurrency();
+            std::size_t threads = hw ? hw : 1;
+
+            printf("[parallel_sort] 不稳定多线程（%zu 线程，分块排序 + 归并树）—— 并行 / 串行\n",
+                   threads);
+            printf("%-22s %11s %11s %9s\n", "TestCase", "并行", "串行", "加速比");
+            printf("------------------------------------------------------\n");
+
+            for (DataType type : test_cases) {
+                auto data = generate_data(type, n, rng);
+
+                auto f_par = [threads](std::vector<int>& v) {
+                    aces::parallel_sort(v.begin(), v.end(), std::less<>{}, threads);
+                };
+                auto f_ser = [](std::vector<int>& v) { aces::sort(v.begin(), v.end()); };
+
+                verify(data, f_par, CheckSorted, "ACES parallel_sort");
+                verify(data, f_ser, CheckSorted, "ACES sort");
+
+                double t_par = measure_us(data, f_par, runs, warmup);
+                double t_ser = measure_us(data, f_ser, runs, warmup);
+
+                printf("%-22s %11s %11s %8s\n",
+                       get_type_name(type), us_text(t_par).c_str(), us_text(t_ser).c_str(),
+                       ratio_text(t_ser, t_par).c_str());
+            }
+            printf("\n");
+
+            printf("[parallel_stable_sort] 稳定多线程（%zu 线程）—— 并行 / 串行\n", threads);
+            printf("%-22s %11s %11s %9s\n", "TestCase", "并行", "串行", "加速比");
+            printf("------------------------------------------------------\n");
+
+            for (DataType type : test_cases) {
+                auto data = generate_data(type, n, rng);
+
+                auto f_par = [threads](std::vector<int>& v) {
+                    aces::parallel_stable_sort(v.begin(), v.end(), std::less<>{}, threads);
+                };
+                auto f_ser = [](std::vector<int>& v) { aces::stable_sort(v.begin(), v.end()); };
+
+                verify(data, f_par, CheckSorted, "ACES parallel_stable_sort");
+                verify(data, f_ser, CheckSorted, "ACES stable_sort");
+
+                double t_par = measure_us(data, f_par, runs, warmup);
+                double t_ser = measure_us(data, f_ser, runs, warmup);
+
+                printf("%-22s %11s %11s %8s\n",
+                       get_type_name(type), us_text(t_par).c_str(), us_text(t_ser).c_str(),
+                       ratio_text(t_ser, t_par).c_str());
+            }
+            printf("\n");
+        }
 
         // ==================== 3. partial_sort：前 k 小 ====================
         printf("[partial_sort] 取出前 %d 小并排序 —— ACES / std::partial_sort\n", k);

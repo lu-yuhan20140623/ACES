@@ -2,6 +2,59 @@
 
 本项目遵循语义化版本：主版本号用于不兼容的接口变更，次版本号用于新增功能与性能改进，修订号用于缺陷修复以及测试、基准、文档等不改变库行为的改动。
 
+## 1.23.0
+
+### 并行接口：parallel_sort / parallel_stable_sort
+
+新增两个多线程接口，与串行接口同语义、同契约：
+
+```cpp
+aces::parallel_sort(v.begin(), v.end());                            // 自动线程数
+aces::parallel_sort(v.begin(), v.end(), std::less<>{}, 8);          // 指定线程数
+aces::parallel_stable_sort(v.begin(), v.end());                     // 稳定
+aces::parallel_stable_sort(v.begin(), v.end(), comp, threads);
+```
+
+`threads = 0`（默认）表示自动：取 `std::thread::hardware_concurrency()`，再按
+`PARALLEL_MAX_THREADS(64)` 与「每个线程至少 `PARALLEL_MIN_CHUNK(128K)` 个元素」收敛。
+
+**结构。** 三条路径，按数据形态路由：
+
+1. **并行 LSD 基数排序**：整型键 + 默认 `less` 且数据无结构（随机 / 重复密集 / 锯齿）时启用。
+   每趟分三步并行：各线程统计本分片直方图、汇总出每个线程的桶起点、各线程散射本分片。
+   线程内从左到右散射、线程间按分片顺序排位，稳定性与串行基数排序一致。
+2. **分块串行排序 + 并行归并树**：其余情形（非整型 / 自定义比较器 / 近有序）把区间切成 p 段，
+   每段用串行最优路径（pdqsort / 自然 run 归并）排好，再做 ⌈log₂p⌉ 轮两两归并。
+   每轮内各对归并的读写区间互不相交，无需加锁；源/目标在数组与缓冲间 ping-pong，每轮 2n 访存。
+3. **交回串行**：规模 < `PARALLEL_MIN_SIZE(256K)`、线程数收敛到 1、已升序、严格递减、
+   或 pipe organ 这类「极少数超长 run」结构（O(1) 采样候选 + 真实 run 计数确认）时，
+   直接调用串行实现——这些数据上串行已接近线性，并行的分块与归并轮次只会更慢。
+
+**与串行接口的关系。** 两者结果逐元素一致（`parallel_stable_sort` 同样稳定）。
+`parallel_sort` 在整型无结构数据上会走基数排序，因而比串行的 pdqsort 快一个数量级；
+`parallel_stable_sort` 在同一数据上与串行基数排序同源，加速来自分片并行，受内存带宽限制。
+
+**契约与降级。** 入口检查与串行版一致（连续内存、`int` 计数、非重入），不满足时回落
+`std::sort` / `std::stable_sort`。O(n) 缓冲分配失败静默回落到串行实现；工作线程中比较器
+抛出的异常被捕获、在调用线程重新抛出，元素集合不变。线程创建失败时，未启动的分片由
+主线程顺序补完，只损失并行度、不影响结果。
+
+**内存与线程。** 额外内存为一块 n 元素缓冲（归并树还另有各工作线程 ≤ n/p 的
+`thread_local` 缓冲）。工作线程是临时创建的，调用结束即回收，不常驻。
+
+**构建。** CMake 目标 `ACES::aces` 通过 `Threads::Threads` 传播线程依赖；不用 CMake 时
+Linux 需加 `-pthread`（Windows 无需额外选项）。
+
+**实测。** N=1e7、`int`、20 硬件线程、`-O3`，并行相对 ACES 串行的加速比：
+随机 `parallel_sort` 约 20~30x（基数排序对 pdqsort）、重复值 7~11x、锯齿约 5x，
+`parallel_stable_sort` 随机约 3x、近有序约 2.5~3.5x；pipe organ 因交回串行约 0.7~0.8x。
+
+**测试与基准。** `tests/test_aces.cpp` 新增「并行接口」分组：线程数 1/2/0、五种数据形态、
+稳定语义、字符串与降序比较器、小数组串行回落、deque 回落、分配失败降级、
+工作线程异常传播。`benchmark/benchmark.cpp` 新增 `[parallel_sort]` /
+`[parallel_stable_sort]` 两组，与本机串行实现对比并输出加速比。测试的分配计数器改为
+`std::atomic`，以适配工作线程并发分配。
+
 ## 1.22.0
 
 ### 动态库形态：C API 导出

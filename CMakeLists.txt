@@ -1,9 +1,11 @@
 cmake_minimum_required(VERSION 3.14)
 
 project(ACES
-        VERSION 1.22.0
+        VERSION 1.23.0
         DESCRIPTION "Almost-sorted Optimization Sorting Library (header-only)"
         LANGUAGES CXX)
+
+find_package(Threads REQUIRED)
 
 # ---- header-only 库目标 ----
 add_library(aces INTERFACE)
@@ -13,6 +15,8 @@ target_include_directories(aces INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_compile_features(aces INTERFACE cxx_std_17)
+# 并行接口使用 std::thread；Linux 下需要 pthread，由 Threads::Threads 传播给使用者
+target_link_libraries(aces INTERFACE Threads::Threads)
 
 # ---- 安装规则 ----
 include(GNUInstallDirs)

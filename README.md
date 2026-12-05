@@ -4,15 +4,17 @@
 [![C++17](https://img.shields.io/badge/C%2B%2B-17%2B-blue.svg)]()
 [![Header-only](https://img.shields.io/badge/header--only-yes-brightgreen.svg)](aces.h)
 
-Header-only 排序库，面向**近有序 / 结构化**数据优化，同时在全随机数据上保持与 `std::sort` 持平。
+Header-only C++ 排序库，面向**近有序 / 结构化**数据优化，在全随机数据上也不输 `std::sort`。
 
 - 单一头文件 [`aces.h`](aces.h)，C++17 起，仅依赖标准库，无需编译或链接
-- 不稳定的 `sort` 会自动识别数据形态并选择最优路径
-- 稳定的 `stable_sort` 对整型键走 LSD 基数排序，其余走自然 run 归并（ping-pong 缓冲 + galloping）
-- `stable_sort_inplace` 提供同语义版本：默认只用一块 ≤ 64 KB 的小缓冲，传 `0` 可完全零分配
+- 不稳定的 `sort` 自动识别数据形态（趋势、run、重复密度、pipe organ），选择最优路径
+- 稳定的 `stable_sort` 对整型键走 LSD 基数排序，其余走自然 run 归并（ping-pong + galloping）
+- `stable_sort_inplace` 同语义但只用一块 ≤ 64 KB 的小缓冲，传 `0` 可完全零分配
+- **1.23.0 新增多线程接口** `parallel_sort` / `parallel_stable_sort`：分块排序 + 并行归并树，
+  整型无结构数据走并行基数排序
 - 另提供 `partial_sort` / `nth_element`
 
-当前版本 **1.22.0**，变更见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本 **1.23.0**，变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
@@ -20,6 +22,7 @@ Header-only 排序库，面向**近有序 / 结构化**数据优化，同时在�
 
 - [快速开始](#快速开始)
 - [接口](#接口)
+- [并行接口](#并行接口)
 - [C API / 动态库](#c-api--动态库)
 - [sort 的路由策略](#sort-的路由策略)
 - [stable_sort 的路由策略](#stable_sort-的路由策略)
@@ -43,12 +46,21 @@ std::vector<int> v = {5, 3, 8, 1, 9, 2};
 aces::sort(v.begin(), v.end());                    // 不稳定，近有序优化
 aces::stable_sort(v.begin(), v.end());             // 稳定
 aces::sort(v.begin(), v.end(), std::greater<>{});  // 自定义比较器
+
+aces::parallel_sort(v.begin(), v.end());           // 多线程，线程数自动
+aces::parallel_stable_sort(v.begin(), v.end());    // 多线程且稳定
 ```
 
 编译，无需链接任何库：
 
 ```bash
 g++ main.cpp -o main -std=c++17 -O2
+```
+
+使用并行接口时，Linux 需要链接 pthread（Windows 无需额外选项）：
+
+```bash
+g++ main.cpp -o main -std=c++17 -O2 -pthread
 ```
 
 更多用法见 [`examples/basic.cpp`](examples/basic.cpp)。
@@ -67,6 +79,8 @@ find_package(ACES REQUIRED)
 target_link_libraries(your_target PRIVATE ACES::aces)
 ```
 
+`ACES::aces` 会通过 `Threads::Threads` 把线程依赖传播给使用者。
+
 ---
 
 ## 接口
@@ -74,15 +88,18 @@ target_link_libraries(your_target PRIVATE ACES::aces)
 | 接口 | 稳定性 | 实现 | 说明 |
 |------|--------|------|------|
 | `aces::sort(first, last [, comp])` | 不稳定 | 形态识别 + 归并/快排 | 主接口，近有序数据显著加速 |
-| `aces::stable_sort(first, last [, comp])` | **稳定** | 基数排序 / 自然 run 归并 | 整型键走 LSD 基数排序，其余走归并；相等元素保持原有相对顺序 |
-| `aces::stable_sort_inplace(first, last [, comp [, buffer_bytes]])` | **稳定** | 小缓冲自适应归并 | 默认最多 64 KB 堆缓冲，缓冲不足时旋转递归；传 `buffer_bytes = 0` 则完全不分配（O(n log²n)，额外只有调用栈） |
-| `aces::stable_sort_inplace(first, last, comp, buffer_bytes, mr)` | **稳定** | 同上，缓冲来自 `std::pmr::memory_resource*` | 自定义内存池；`buffer_bytes = 0` 时不向资源申请；`mr = nullptr` 回落 `std::stable_sort` |
+| `aces::stable_sort(first, last [, comp])` | **稳定** | 基数排序 / 自然 run 归并 | 整型键走 LSD 基数排序，其余走归并 |
+| `aces::stable_sort_inplace(first, last [, comp [, buffer_bytes]])` | **稳定** | 小缓冲自适应归并 | 默认最多 64 KB 堆缓冲；`buffer_bytes = 0` 则零分配（O(n log²n)） |
+| `aces::stable_sort_inplace(first, last, comp, buffer_bytes, mr)` | **稳定** | 同上，缓冲来自 `std::pmr::memory_resource*` | 自定义内存池；`mr = nullptr` 回落 `std::stable_sort` |
+| `aces::parallel_sort(first, last [, comp [, threads]])` | 不稳定 | 并行基数 / 分块+归并树 | 多线程版本；`threads = 0` 自动 |
+| `aces::parallel_stable_sort(first, last [, comp [, threads]])` | **稳定** | 同上，归并保持稳定 | 多线程版本；结果与 `stable_sort` 逐元素一致 |
 | `aces::partial_sort(first, mid, last [, comp])` | 不稳定 | 堆 | `[first, mid)` 存放前 k 小且有序 |
 | `aces::nth_element(first, nth, last [, comp])` | 不稳定 | introselect | `nth` 位置存放第 n 小元素 |
 | `aces::release_buffer<T>()` | — | — | 释放该线程为该类型缓存的临时缓冲 |
 | `aces::version()` | — | — | 返回版本号字符串 |
 
-所有接口均提供带 `comp` 与不带 `comp`（默认 `std::less<>`）两个重载。
+串行接口均提供带 `comp` 与不带 `comp`（默认 `std::less<>`）两个重载；
+并行接口另有显式指定线程数的重载（见下一节）。
 
 **C++20 下另有 ranges 重载（支持投影）**，语义与迭代器版本完全一致：
 
@@ -94,15 +111,115 @@ aces::stable_sort_inplace(v, std::less<>{}, &Record::key);
 aces::stable_sort_inplace(v, std::size_t{0});      // range + 缓冲预算
 ```
 
-投影参数接受成员指针、成员函数或任意可调用体（内部用 `std::invoke`）。`partial_sort` / `nth_element` 因为要额外传 `mid` / `nth`，没有 ranges 重载。
+投影参数接受成员指针、成员函数或任意可调用体（内部用 `std::invoke`）。`partial_sort` /
+`nth_element` 因为要额外传 `mid` / `nth`，没有 ranges 重载；并行接口目前只提供迭代器版本。
 
-**`std::pmr`**：`stable_sort_inplace` 的小缓冲可以从你提供的 `memory_resource` 分配，便于接内存池或统计：
+**`std::pmr`**：`stable_sort_inplace` 的小缓冲可以从你提供的 `memory_resource` 分配：
 
 ```cpp
 std::pmr::monotonic_buffer_resource pool;
 aces::stable_sort_inplace(v.begin(), v.end(), comp,
                           aces::STABLE_INPLACE_BUFFER_BYTES, &pool);
 ```
+
+---
+
+## 并行接口
+
+### 用法
+
+```cpp
+std::vector<int> v = ...;
+aces::parallel_sort(v.begin(), v.end());                  // 自动线程数
+aces::parallel_sort(v.begin(), v.end(), std::greater<>{});// 自定义比较器
+aces::parallel_sort(v.begin(), v.end(), std::less<>{}, 8); // 指定 8 线程
+
+aces::parallel_stable_sort(v.begin(), v.end());           // 稳定，自动线程数
+aces::parallel_stable_sort(v.begin(), v.end(), comp, 4);  // 稳定，4 线程
+```
+
+`threads = 0`（默认）表示自动：取 `std::thread::hardware_concurrency()`，再按
+`PARALLEL_MAX_THREADS`（64）和「每个线程至少 `PARALLEL_MIN_CHUNK`（128K）个元素」收敛。
+显式传入的线程数同样受这两条上限约束。
+
+### 路由
+
+并行接口不是简单地把串行算法拆到多线程，而是先判形态：
+
+```
+规模 < PARALLEL_MIN_SIZE(256K) 或线程数收敛到 1 → 串行实现
+已升序                                          → 直接返回
+严格递减                                        → 整体 reverse
+pipe organ 类极少数超长 run（采样 + run 计数确认）→ 交回串行形态识别
+无结构 + 整型 + 默认 less                        → 并行 LSD 基数排序
+其余（近有序 / 非整型 / 自定义比较器）           → 分块串行排序 + 并行归并树
+```
+
+**并行基数排序。** 每趟分三步：各线程统计自己分片内每个桶的计数；汇总出每个线程的
+桶起点（全局起点 + 前面分片之和）；各线程把自己的分片散射到目标数组。线程内从左到右
+散射、线程间按分片顺序排位，所以同键元素保持原始相对顺序，稳定性与串行基数排序一致。
+值域很窄（大量重复）时高位趟是恒等变换、串行只需 1 趟且已贴着内存带宽上限，此时并行
+收不回线程开销，实现会自动交回串行。
+
+**分块 + 归并树。** 把区间切成 p 段，每段用串行最优路径（pdqsort / 自然 run 归并）排好，
+再做 ⌈log₂p⌉ 轮相邻两两归并。每轮内各对归并的读写区间互不相交，因此不需要锁；
+源与目标在数组和缓冲之间 ping-pong，每轮只有 2n 次访存。
+
+**为什么长 run 数据交回串行。** pipe organ 这类数据只有 2 个 run，串行自然归并一趟就能
+完成（O(n) 量级）；并行的分块 + log₂p 轮归并反而多出几倍搬运。实现先用 O(1) 的
+pipe organ 采样做候选，再用真实 run 计数确认——被扰动过的 pipe organ run 数远超阈值，
+仍会走并行归并。
+
+### 稳定性与一致性
+
+- `parallel_stable_sort` 与 `stable_sort` **逐元素一致**（同样稳定）
+- `parallel_sort` 只保证有序（不稳定），在整型 + 默认 `less` 且数据无结构时走基数排序，
+  因此比串行 `sort` 的 pdqsort 快一个数量级
+
+### 内存
+
+- 基数路径：一块 n 元素的缓冲
+- 归并树路径：一块 n 元素的缓冲，外加各工作线程 ≤ n/p 的 `thread_local` 缓冲
+- 工作线程临时创建、调用结束即回收，不常驻；不会嵌套并行（工作线程内跑串行实现）
+
+### 异常与降级
+
+| 情况 | 行为 |
+|------|------|
+| 非连续区间（如 `std::deque`）、长度 > `INT_MAX`、比较器内重入 | 回落 `std::sort` / `std::stable_sort` |
+| O(n) 缓冲分配失败 | 静默回落到串行实现，不向调用方抛异常 |
+| 比较器在工作线程中抛异常 | 捕获后在调用线程重新抛出；元素集合不变 |
+| 线程创建失败（如系统线程数耗尽） | 未启动的分片由主线程顺序补完，结果正确，只损失并行度 |
+| 比较器内再次调用 aces 接口 | 内层回落 std 实现，不复用外层缓冲 |
+
+### 性能
+
+N=1e7、`int`、20 硬件线程、GCC `-O3`，下表为**并行 / ACES 串行**的加速比（三次运行的范围）：
+
+| 场景 | `parallel_sort` | `parallel_stable_sort` |
+|------|-----------------|------------------------|
+| 完全随机 | **20x ~ 30x**（基数对 pdqsort） | **2.7x ~ 3.7x** |
+| 完全有序 | 1.0x | 1.0x |
+| 几乎有序(1%交换) | 2.4x ~ 2.5x | 2.9x ~ 3.9x |
+| 高度有序(0.1%交换) | 2.1x ~ 2.7x | 1.4x ~ 1.7x |
+| 完全逆序 | 1.0x | 1.0x |
+| 大量重复(100值) | 10x ~ 12x | 0.95x ~ 1.1x |
+| 少量重复(10值) | 6.8x ~ 8.3x | 0.95x ~ 1.0x |
+| 锯齿(period=4) | 4.6x ~ 5.8x | 0.95x ~ 1.25x |
+| pipe organ | 0.63x ~ 0.67x（交回串行） | 0.72x ~ 0.80x（交回串行） |
+| 扰动 pipe organ(0.1%) | 2.8x ~ 3.4x | 1.6x ~ 2.0x |
+| 扰动 pipe organ(1%) | 4.2x ~ 5.1x | 3.8x ~ 5.5x |
+
+要点：
+
+- **整型随机 / 重复数据是最大受益者**：`parallel_sort` 走并行基数排序，相对串行 pdqsort
+  快一个数量级；`parallel_stable_sort` 受内存带宽限制，仍稳定在 3 倍上下
+- **结构化数据加速来自分块**：近有序、扰动 pipe organ 的分块内排序是串行最优路径，
+  归并树只多出 ⌈log₂p⌉ 轮搬运，因此保持 2~5 倍
+- **pipe organ 交回串行后约 0.7x**：多出的只有形态探测的一趟扫描，绝对耗时仍在十毫秒级；
+  这类数据本就不需要并行
+- **规模较小时收益收敛**：N=1e6 时随机 `parallel_sort` 约 8x、`parallel_stable_sort` 约 2x，
+  结构化数据因线程开销可能低于 1x；N<256K 自动走串行，与串行接口等价
 
 ---
 
@@ -128,8 +245,8 @@ g++ -O3 -std=c++17 -DACES_DLL_EXPORTS -shared -static-libgcc -static-libstdc++ \
 
 ### 接口
 
-[`dll/aces_dll.h`](dll/aces_dll.h) 用显式实例化导出 4 种类型的 C 函数，命名规则 `aces_<操作>_<类型>`，
-类型后缀为 `i32` / `i64` / `f32` / `f64`：
+[`dll/aces_dll.h`](dll/aces_dll.h) 用显式实例化导出 4 种类型的 C 函数，命名规则
+`aces_<操作>_<类型>`，类型后缀为 `i32` / `i64` / `f32` / `f64`：
 
 | 操作 | 说明 |
 |------|------|
@@ -154,6 +271,7 @@ aces_stable_sort_i32(v, 4, my_cmp);    /* 自定义比较器：返回非 0 表�
 - 只接受**连续内存**的指针区间，不支持迭代器或非连续容器
 - 比较器是 C 函数指针，无法内联，因此比头文件版慢一些
 - 对外只提供上述 4 种类型；其它类型请直接用 `aces.h`
+- 并行接口暂不导出到 C API（线程数、异常语义都不适合跨语言边界）
 
 ---
 
@@ -203,18 +321,22 @@ detect_trend 采样（前 200 个元素）
 
 - 每趟 11 位，32 位键只需 3 趟（8 位数字则需 4 趟）
 - 一趟读同时统计所有趟的桶计数，省掉后几趟的独立计数读
-- 某趟若全部键落在同一桶（值域极窄，例如只有 10 种取值）则该趟是恒等变换，直接跳过——重复值密集场景常只做 1 趟
+- 某趟若全部键落在同一桶（值域极窄，例如只有 10 种取值）则该趟是恒等变换，直接跳过
 
 **归并对有结构的数据更省。** 基数排序的趟数固定，成本与数据形态无关；归并则在近有序、含长单调段（pipe organ）的数据上能整体搬运有序段而不逐个比较。因此用 1024 点采样估计「逆序相邻对」占比，并检测开头是否存在长单调前缀：无结构（随机 / 重复密集 / 锯齿）走基数排序，有结构走归并。
 
-**galloping 只在值得的时候打开。** galloping 用一次二分把「同一侧连续可取走的一整段」整块搬运，对结构化数据收益很大；但它要为每个元素维护一次计数与分支。随机数据的每一层都是等长归并，连续取自同一侧的情况罕见，这份计数就是纯开销。因此这一趟归并是否启用 galloping 由两个廉价信号决定：
+**galloping 只在值得的时候打开。** galloping 用一次二分把「同一侧连续可取走的一整段」整块搬运，对结构化数据收益很大；但它要为每个元素维护一次计数与分支。因此这一趟归并是否启用 galloping 由两个廉价信号决定：
 
 - 采样估算的逆序相邻对占比 < 0.30（近有序、锯齿这类成簇重复的数据）
 - 检测出的 run 数 ≤ n/24（pipe organ 及其扰动这类长 run 数据）
 
-两者都不满足（随机、均匀重复值）时走无计数的逐元素归并，其余情况仍走 galloping 版。N=3e6、`int` + 自定义比较器（强制非基数路径）实测：完全随机 216 → 187 ms，大量重复 110 → 95 ms，同时 pipe organ、扰动 pipe organ、近有序各项的耗时不变。
+两者都不满足（随机、均匀重复值）时走无计数的逐元素归并。
 
-**原地版本 `stable_sort_inplace`。** 同样的稳定语义，但最多只用一块**上限 64 KB** 的小缓冲（`STABLE_INPLACE_BUFFER_BYTES`）：分治后合并时，任一侧能整段装进缓冲就直接搬进缓冲、一次线性归并；两侧都超过缓冲时，从较长一侧切半、在另一侧二分定位、旋转后递归。旋转只发生在「两侧都超过缓冲」的上层，因此比较与移动都回到 O(n log n) 量级。切分点用 `lower_bound`（右半）与 `upper_bound`（左半），缓冲归并相等时先取左段（正向）或先取右段（反向），两种方式下相等元素都保持原有相对顺序。显式传 `buffer_bytes = 0` 则完全不分配，退化为纯旋转版（O(n log²n)，额外空间只有调用栈）。它同时是 `stable_sort` 的兜底路径：O(n) 缓冲分配失败时先尝试这块小缓冲，仍失败再走零分配版本，而不是转调 `std::stable_sort`（后者同样需要分配）。
+**原地版本 `stable_sort_inplace`。** 同样的稳定语义，但最多只用一块**上限 64 KB** 的小缓冲
+（`STABLE_INPLACE_BUFFER_BYTES`）：分治后合并时，任一侧能整段装进缓冲就直接搬进缓冲、
+一次线性归并；两侧都超过缓冲时，从较长一侧切半、在另一侧二分定位、旋转后递归。显式传
+`buffer_bytes = 0` 则完全不分配，退化为纯旋转版（O(n log²n)，额外空间只有调用栈）。
+它同时是 `stable_sort` 的兜底路径。
 
 **插入排序用 `std::upper_bound`。** 二分插入若用 `lower_bound` 会把新元素插到相等元素之前，稳定排序立刻变不稳定（1.17.0 修复的缺陷）。
 
@@ -222,7 +344,8 @@ detect_trend 采样（前 200 个元素）
 
 ## 性能
 
-N = 10,000,000，`int`，GCC `-O3`。每项取 3 次运行的最快值，数据拷贝不计入计时，正确性校验在计时之外执行。原始输出单位为微秒，下表换算为毫秒。
+以下为**串行接口**的横向对比。N = 10,000,000，`int`，GCC `-O3`。每项取多次运行的最快值，
+数据拷贝不计入计时，正确性校验在计时之外执行。原始输出单位为微秒，下表换算为毫秒。
 
 ### sort（不稳定，四算法横向对比）
 
@@ -242,10 +365,9 @@ N = 10,000,000，`int`，GCC `-O3`。每项取 3 次运行的最快值，数据�
 
 要点：
 
-- 11 个用例在本机均不慢于 `std::sort`；pipe organ 达 56 倍、完全有序达 35 倍，这类差异属于数量级，跨环境稳定
-- 完全随机与 pdqsort 持平（1.00x），比 `std::sort` 快 2%；三者都在同一噪声区间内
-- 「几乎有序 / 高度有序」落后 pdqsort 约 7%，这是形态识别与重复密度采样的固定开销；该差距较小，换编译器后幅度会变
-- 参考实现 pdqsort / timsort 在基准中均做了结果校验，timsort 在完全有序、pipe organ 上同样很强
+- 11 个用例均不慢于 `std::sort`；pipe organ 达 56 倍、完全有序达 35 倍，属于数量级差异
+- 完全随机与 pdqsort 持平（1.00x），比 `std::sort` 快 2%
+- 「几乎有序 / 高度有序」落后 pdqsort 约 7%，这是形态识别与重复密度采样的固定开销
 
 ### stable_sort（稳定）
 
@@ -263,27 +385,13 @@ N = 10,000,000，`int`，GCC `-O3`。每项取 3 次运行的最快值，数据�
 | 扰动 pipe organ(0.1%) | **53.5 ms** | 109.8 ms | 86.9 ms | **2.05x** | **1.63x** |
 | 扰动 pipe organ(1%) | 146.4 ms | **127.5 ms** | 141.5 ms | 0.87x | 0.97x |
 
-1.19.0 用自然 run 检测 + galloping 归并替掉固定块宽（24）的等宽两两归并，此前相对 timsort 的短板被补齐：
-
-| 场景 | 1.18.2 | 1.19.0 | 变化 |
-|---|---|---|---|
-| pipe organ | 144.0 ms（0.13x tim） | 12.5 ms（0.97x tim） | **快 11.5 倍** |
-| 高度有序(0.1%交换) | 153.2 ms | 54.0 ms | 快 2.8 倍 |
-| 扰动 pipe organ(0.1%) | 211.4 ms | 53.5 ms | 快 4.0 倍 |
-| 几乎有序(1%交换) | 206.4 ms | 148.7 ms | 快 28% |
-| 完全随机 | 149.7 ms | 106.1 ms | 快 29% |
-
-无结构数据仍由基数排序数倍领先（随机 8.0x、重复值 16x~21x、锯齿 11.8x）。「几乎有序 1%」与「扰动 pipe organ 1%」两项落在 0.76x~0.87x，属于不可下结论的小幅差异区间。
-
-> 上表为 `int` 且使用默认 `std::less` 时的结果，此时走基数排序。换成自定义比较器或非整型值类型时，`stable_sort` 走自然 run 归并：pipe organ 等强结构化数据仍有领先，随机与均匀重复值接近 `std::stable_sort`；逐项见下一节的「值类型与比较器」。
-
-> 基准的 `[stable_sort]` 组并列输出 timsort（同为稳定排序），用 `vs tim` 列反映「同类实现」之间的差距。1.18.2 时 timsort 在 pipe organ 上领先 7.6 倍（18.8 ms vs 144.0 ms），1.19.0 加入 galloping 后差距消失（12.5 ms vs 12.2 ms）。
+> 上表为 `int` + 默认 `std::less` 的结果，此时走基数排序。换成自定义比较器或非整型值类型时，
+> `stable_sort` 走自然 run 归并：强结构化数据仍有领先，随机与均匀重复值接近 `std::stable_sort`。
 
 ### stable_sort_inplace（稳定，小缓冲原地归并）
 
-`stable_sort_inplace` 与 `stable_sort` 结果完全一致（稳定、逐元素相同），但只申请一块**上限 64 KB** 的小缓冲，合并时任一侧能整段装进缓冲就线性归并，否则对半切分后旋转递归。传 `buffer_bytes = 0` 可完全不分配，退化为纯旋转版。
-
-N=1e7、`int`、本机实测（毫秒，单次运行，机器存在并发负载，绝对值不可与其他表比较，只看比值）：
+结果与 `stable_sort` 逐元素一致，但只申请一块**上限 64 KB** 的小缓冲。N=1e7、`int` 实测
+（单次运行，机器存在并发负载，只看比值）：
 
 | 场景 | 64 KB 缓冲 | vs std | 零分配(0) | vs std |
 |------|-----------|--------|-----------|--------|
@@ -299,23 +407,22 @@ N=1e7、`int`、本机实测（毫秒，单次运行，机器存在并发负载�
 | 扰动 pipe organ(0.1%) | **119 ms** | 0.89x | 248 ms | 0.43x |
 | 扰动 pipe organ(1%) | **146 ms** | 0.85x | 354 ms | 0.35x |
 
-要点：
-
-- 默认路径已基本追平 `std::stable_sort`：11 项中 9 项落在 0.82x~1.03x，pipe organ 反而快 36%；不再有 3~4 倍的落后
-- 相比 1.20.0 之前的纯旋转实现（同规模随机 4337 ms、0.24x），默认路径快了 4.5 倍；零分配版也因新增的「两半已就位」早退，从 4337 ms 降到 3016 ms
-- 缓冲收益在 16 KB 后饱和：完全随机 N=1e7 实测 16 KB 966 ms、64 KB 956 ms、256 KB 958 ms、1 MB 940 ms，因此默认取 64 KB
+- 默认路径已基本追平 `std::stable_sort`：11 项中 9 项落在 0.82x~1.03x，pipe organ 快 36%
+- 缓冲收益在 16 KB 后饱和，因此默认取 64 KB
 - 已升序 / 严格递减两条快路径让这两类数据仍有 20 倍以上领先，且与缓冲预算无关
-- 它是 `stable_sort` 的兜底：O(n) 缓冲分配失败时先尝试这块小缓冲，仍失败才走零分配版本（`std::stable_sort` 在内存耗尽时同样无法分配，因此不再回落到它）
 
 ### partial_sort / nth_element
 
-`partial_sort`（取前 0.1% 小）除「几乎有序」一项为 0.83x 外，其余 10 项均在 0.93x~1.06x 之间，与 `std::partial_sort` 基本相当，两者都是堆实现。
+`partial_sort`（取前 0.1% 小）除「几乎有序」一项为 0.83x 外，其余 10 项均在 0.93x~1.06x，
+与 `std::partial_sort` 基本相当，两者都是堆实现。
 
-`nth_element`（取中位数）在结构化的 pipe organ 系列上快 5~8 倍（10.7 ms vs 83.4 ms），完全随机与锯齿上快 8%~12%；在高度有序、大量重复上偏慢 10%~31%。
+`nth_element`（取中位数）在结构化的 pipe organ 系列上快 5~8 倍（10.7 ms vs 83.4 ms），
+完全随机与锯齿上快 8%~12%；在高度有序、大量重复上偏慢 10%~31%。
 
 ### 值类型与比较器
 
-上面两组数据都是 `int` + 默认 `std::less`。换成别的值类型后，基数排序路径失效，实际走的是比较排序。N=1e5 实测（微秒）：
+上面两组数据都是 `int` + 默认 `std::less`。换成别的值类型后，基数排序路径失效，实际走的是
+比较排序。N=1e5 实测（微秒）：
 
 | 类型 / 比较器 | 场景 | sort ACES | sort std | stable ACES | stable std |
 |---|---|---|---|---|---|
@@ -328,20 +435,17 @@ N=1e7、`int`、本机实测（毫秒，单次运行，机器存在并发负载�
 | `std::string` / less | pipe organ | **2144** | 48020 | **14552** | 17623 |
 | `Record` / 按 key | 完全有序 | **41** | 1231 | **42** | 810 |
 
-表格中加粗只是标出该次运行更小的那个数，**不代表跨环境结论**。尤其 `long long` 一行记录的是 0.79x，而同一配置复跑同一份代码会变成 1.06x——本表只用于看量级，逐项优劣以下一节跨配置的结果为准。
+加粗只标出该次运行更小的那个数，**不代表跨环境结论**：
 
-要点（需结合下文的「测量环境与波动」一起看）：
-
-- **结构化数据上的优势与值类型无关**：`std::string` 的 pipe organ 仍快一个数量级以上（比较长字符串代价高，扫描出的顺序信息更值钱）
-- **全随机数据上 `sort` 与 `std::sort` 方向不定**：本机不同配置下比值在 0.98x~1.14x 之间摆动，既有 ACES 略快也有略慢，不应据此断言谁更优
-- **`stable_sort` 的非整型路径已接近 `std::stable_sort`**：自定义比较器与非整型值类型无法走基数排序，1.19.2 时实测 0.72x~0.99x；1.20.0 改为 galloping 按需启用后，随机数据从 0.83x 提到 0.96x、大量重复从 0.80x 提到 0.91x，结构化数据保持不变。这类比值仍在 0.8x~1.2x 的不可下结论区间内，只能说「不再有系统性落后」
-- **只有基数排序路径的优势方向稳定**：`int` + 默认 `std::less` 且数据无结构时，四种配置下均为 10x 以上
-
-上表的绝对数字来自单次运行（`-O2`），仅作量级参考；判定优劣请以下一节的跨配置结果为准。
+- **结构化数据上的优势与值类型无关**：`std::string` 的 pipe organ 仍快一个数量级以上
+- **全随机数据上 `sort` 与 `std::sort` 方向不定**：不同配置下比值在 0.98x~1.14x 之间摆动
+- **`stable_sort` 的非整型路径已接近 `std::stable_sort`**，落在 0.8x~1.2x 的不可下结论区间
+- **只有基数排序路径的优势方向稳定**：`int` + 默认 `std::less` 且数据无结构时，各配置下均 10x 以上
 
 ### antiqsort 对抗性输入
 
-按 McIlroy「A Killer Adversary for Quicksort」的方式构造：数据不预先生成，而是在每次比较时现场给未定值元素赋值，使比较序列专门针对被测算法构成最坏情况。对手给出的结果始终自洽，因此排序结果仍必须正确。n=20000：
+按 McIlroy「A Killer Adversary for Quicksort」的方式构造：数据不预先生成，而是在每次比较时
+现场给未定值元素赋值，使比较序列专门针对被测算法构成最坏情况。n=20000：
 
 | 算法 | 耗时 | 比较次数 | 占 n·log₂n 倍数 |
 |---|---|---|---|
@@ -351,80 +455,76 @@ N=1e7、`int`、本机实测（毫秒，单次运行，机器存在并发负载�
 | **ACES `stable_sort`** | **0.34 ms** | **270 173** | **0.9x** |
 | `std::stable_sort` | 0.48 ms | 276 533 | 1.0x |
 
-朴素快排被精确压到 n²/2 次比较，说明对手有效；ACES 的坏划分计数（3 次后回退堆排序）把它稳稳拉回 O(n log n)，且结果全部通过对手键值校验。测试里以 `30·n·log₂n` 为上限断言，防止将来改动引入平方级退化。
+朴素快排被精确压到 n²/2 次比较，说明对手有效；ACES 的坏划分计数（3 次后回退堆排序）把它
+稳稳拉回 O(n log n)。测试里以 `30·n·log₂n` 为上限断言，防止将来改动引入平方级退化。
 
 ### 针对路由判据的对抗性数据
 
-antiqsort 攻击的是「比较排序」这一大类，而 ACES 的复杂度主要来自路由判据的采样——采样只覆盖很小一部分数据，因此可以用极少的改动把算法骗到错误的路径上。`benchmark/adversarial.cpp` 逐一构造了这些输入，每项都给「对抗数据」与「抹掉对抗特征的对照数据」两行，同进程测量，**「代价」= 对抗数据耗时 / 对照数据耗时**，只反映判据被误导的开销，与编译器、CPU 无关。
+antiqsort 攻击的是「比较排序」这一大类，而 ACES 的复杂度主要来自路由判据的采样——采样只覆盖
+很小一部分数据，因此可以用极少的改动把算法骗到错误的路径上。`benchmark/adversarial.cpp`
+逐一构造了这些输入，每项都给「对抗数据」与「抹掉对抗特征的对照数据」两行，同进程测量，
+「代价」= 对抗数据耗时 / 对照数据耗时。
 
-sort，N=1e6（两次运行，比值可复现）。同类型对照列 `pdqsort` 取自 `benchmark/reference_sorts.h` 中的 orlp/pdqsort 简化版：
+sort，N=1e6（两次运行，比值可复现）：
 
 | 场景 | 攻击的判据 | ACES(us) | pdqsort | std(us) | vs pdq | vs std | 代价 |
 |---|---|---|---|---|---|---|---|
-| pipe organ 误判 | 中点后 200 对下降 > 0.6 → 强制碎 run 归并（下降段 300 元素 / 150 元素两档） | 86633~89333 / 84232~86706 | 60180~62124 | 61832~66585 | **0.68x~0.74x** | 0.69x~0.79x | **1.37x~1.49x** |
+| pipe organ 误判 | 中点后 200 对下降 > 0.6 → 强制碎 run 归并（下降段 300 / 150 两档） | 86633~89333 / 84232~86706 | 60180~62124 | 61832~66585 | **0.68x~0.74x** | 0.69x~0.79x | **1.37x~1.49x** |
 | 重复采样欺骗 → DNF | 40 个采样点同值即判「重复密集」 | 11448 / 11596 | 9443 / 10751 | 12674 / 12374 | **0.82x~0.93x** | 1.07x~1.11x | **1.90x~2.03x** |
 | 趋势采样欺骗 | `detect_trend` 只看前 200 对 | 61789 / 63078 | 57464 / 60003 | 62600 / 64427 | 0.93x~0.95x | 1.01x~1.02x | 1.07x~1.08x |
 | 递减前缀欺骗 | 前 200 递减 → 整段 reverse 后重入高有序路径 | 65916 / 67825 | 61903 / 66111 | 65094 / 67182 | 0.91x~1.00x | 0.99x | 1.02x~1.10x |
-| 碎 run 恰达归并阈值 | run 数 = n/1000 触发自然归并 | 42775 / 41725 | 42573 / 43682 | 49765 / 49514 | 1.00x~1.05x | 1.16x~1.19x | 0.89x~0.90x（**判据正确**，非弱点） |
+| 碎 run 恰达归并阈值 | run 数 = n/1000 触发自然归并 | 42775 / 41725 | 42573 / 43682 | 49765 / 49514 | 1.00x~1.05x | 1.16x~1.19x | 0.89x~0.90x（**判据正确**） |
 
-stable_sort，N=4e6（同类型对照用 timsort，两次运行，1.19.1）：
+stable_sort，N=4e6（同类型对照用 timsort）：
 
 | 场景 | 攻击的判据 | ACES(us) | vs tim | vs std | 代价 |
 |---|---|---|---|---|---|
-| 8192 单调前缀 | 旧判据 `has_long_monotone_prefix` 上限固定 8192 | 25078 / 20202 | 15.5x / 19.3x | 12.8x / 15.7x | 1.01x / 0.95x（1.18.2 时 **14x**） |
+| 8192 单调前缀 | 旧判据 `has_long_monotone_prefix` 上限固定 8192 | 25078 / 20202 | 15.5x / 19.3x | 12.8x / 15.7x | 1.01x / 0.95x |
 | 4096 单调前缀 | 前缀减半，验证判据余量 | 22723 / 20747 | 17.3x / 18.6x | 13.9x / 15.3x | 1.05x / 0.77x |
-| 1024 采样对修正 | 把 1024 个等距相邻对逐个修成升序 | 23423 / 22980 | 16.9x / 17.1x | 13.7x / 13.9x | 1.05x / 1.09x（1.18.2 时 **13x**） |
+| 1024 采样对修正 | 把 1024 个等距相邻对逐个修成升序 | 23423 / 22980 | 16.9x / 17.1x | 13.7x / 13.9x | 1.05x / 1.09x |
 | 2048 采样对修正 | 采样点改得更多 | 22059 / 20644 | 17.9x / 18.8x | 14.6x / 15.4x | 0.99x / 0.90x |
 | 16384 采样对修正 | 16 倍采样点，逼近全量 | 21846 / 20928 | 18.0x / 18.6x | 14.4x / 15.2x | 0.93x / 1.04x |
 
-判据收紧后不能把合法结构化数据一起挡在门外，因此另测真实结构数据（无对照行，代价列不适用）：
+三条结论：
 
-| 场景 | ACES(us) | vs tim | vs std |
-|---|---|---|---|
-| pipe organ（真实） | **5276 / 5164** | 0.99x / 1.03x | **6.33x / 6.41x** |
-| 近有序 0.1% 交换 | **16303 / 16377** | **1.82x / 1.78x** | **2.17x / 2.14x** |
-| 近有序 1% 交换 | 51034 / 48848 | 1.05x / 1.07x | 0.86x / 0.85x |
+1. **`stable_sort` 的采样类判据已不再是弱点**：`run_structure_gate` 让采样只作候选、由真实
+   run 计数作最终判定；`near_sorted_verified` 的逐前缀提前退出把复核扫描压到几百个元素。
+   对抗数据的代价降到 0.77x~1.09x（噪声量级），同时保持 13x~19x 于 `std::stable_sort`。
+2. **`sort` 的 pipe organ 检测与重复密度采样仍可被欺骗**，被误导后会输给 pdqsort
+   （代价 1.37x~1.49x / 1.90x~2.03x），`sort` 侧尚未收紧。
+3. **趋势采样与 run 数阈值经检验不是弱点**：误导只损失 4%~8%，run 数恰好达到阈值时归并
+   反而比 pdqsort 快 0%~2%。
 
-三条结论（1.19.1 更新）：
-
-1. **`stable_sort` 的采样类判据已不再是弱点，随机数据无额外开销**。1.18.2 时仅需修改 1024 对相邻元素（0.03% 的数据）或让开头 8192 个元素单调（0.2% 的数据），随机数据就会从基数排序改走归并，代价 12~16 倍。修复分两层：`run_structure_gate` 让采样只作候选、由真实 run 计数作最终判定（伪造采样点改不了 run 数）；`near_sorted_verified` 的逐前缀提前退出（1.19.1）把复核扫描从「随机数据要读 25% 的数组」压到「几百个元素内失败」，对抗数据的代价降到 0.77x~1.09x，即噪声量级，同时保持 13x~19x 于 `std::stable_sort`。
-2. **`sort` 的 pipe organ 检测与重复密度采样可被欺骗，且被误导后会输给 pdqsort**。pipe organ 判真会置 `prefer_merge`，直接跳过 run 数判据，等于放弃了「碎 run 交给快排」的保护，代价 1.37x~1.49x（下降段 150 / 300 元素两档）、相对 pdqsort 掉到 0.68x~0.74x；重复密度判据只需 40 个采样点同值就能把近有序数据推给 DNF，而 DNF 没有 `already_partitioned` 早退信号，代价约 1.7x~1.9x。这两项是本套对抗数据中唯一让 ACES 落后 pdqsort 的场景，`sort` 侧尚未修复。
-3. **趋势采样与 run 数阈值经检验不是弱点**。趋势采样被误导只损失 4%~8%（只是多一次 O(n) run 扫描），vs pdqsort 仍在 0.93x~0.95x；run 数恰好达到阈值时归并反而比 pdqsort 快 0%~2%、比 std 快 9%~23%，说明 `n/1000` 这条线定得合适。
-
-> 所有对抗数据均通过正确性校验（`std::is_sorted`），这里是「变慢」而非「排序错误」。
+所有对抗数据均通过正确性校验（`std::is_sorted`），这里是「变慢」而非「排序错误」。
 
 ### 测量环境与波动
 
-**这些数字只描述一台机器、一个编译器。** 本机为 Windows + GCC 16.1.0（MSYS2 UCRT64）、`-O3`。换成别的编译器、优化级别或 CPU，小幅差异会改变幅度，甚至翻转方向——因此在别处看到的「谁快谁慢」以各自实测为准，本文只对**方向稳定、量级大**的结论下判断。
+**这些数字只描述一台机器、一个编译器。** 本机为 Windows + GCC 16.1.0（MSYS2 UCRT64），`-O3`；
+并行接口测于 20 硬件线程。换成别的编译器、优化级别或 CPU，小幅差异会改变幅度甚至翻转方向。
 
-为验证这一点，把同一份对比代码分别用 4 种配置编译（`-O2`、`-O3`、`-O2 -march=native`、`-O3 -march=native`），每种配置再各跑 2 次，N=1e5，记录 `ACES 耗时 / std 耗时`：
+同一份对比代码用 4 种配置（`-O2`、`-O3`、各加 `-march=native`）各跑 2 次，N=1e5：
 
-| 组合 | 比值范围（4 配置 × 2 次） | 是否可作结论 |
+| 组合 | 比值范围 | 是否可作结论 |
 |---|---|---|
 | `sort`：`int` 全随机 | 0.98x ~ 1.10x | 否，方向会翻转 |
 | `sort`：`long long` 全随机 | 1.01x ~ 1.14x | 否，幅度不稳 |
 | `sort`：`Record` 全随机 | 0.97x ~ 1.12x | 否，方向会翻转 |
 | `sort`：`int` + `greater<>` 全随机 | 0.99x ~ 1.12x | 否，方向会翻转 |
 | `sort`：`int` + 按低 8 位比较 | 1.19x ~ 1.26x | 是，稳定领先约 20% |
-| `stable_sort`：`int` 近有序 1% | 0.72x ~ 0.99x | 方向一致，但幅度不可引用 |
-| `stable_sort`：`int` + `greater<>` 全随机 | 0.78x ~ 0.96x | 方向一致，但幅度不可引用 |
-| `stable_sort`：`int` + 按低 8 位比较 | 0.82x ~ 0.91x | 方向一致，但幅度不可引用 |
-| `stable_sort`：`Record` 全随机 | 0.89x ~ 0.96x | 方向一致，但幅度不可引用 |
+| `stable_sort`：`int` 近有序 1% | 0.72x ~ 0.99x | 方向一致，幅度不可引用 |
+| `stable_sort`：`int` + `greater<>` 全随机 | 0.78x ~ 0.96x | 方向一致，幅度不可引用 |
 | `stable_sort`：`int` 重复 10 值 | 13.3x ~ 16.3x | 是，数量级领先 |
 
-同一配置内复跑的抖动同样明显：`stable_sort` + `greater<>` 在 `-O2` 下两次运行分别是 0.78x 与 0.96x；`sort` + `int` 全随机在两次运行中分别是 1.02x 与 0.98x（连方向都变了）。
+**并发负载的影响比编译器更大。** 同一份代码、同一配置，后台任务运行时 `sort` 全随机 706 ms，
+独占机器时 527 ms，相差 34%。并行接口对负载更敏感（可用核心数直接影响分片）。
 
-> 本节与上表的比值测于 1.19.2。1.20.0 的 galloping 闸门把这些条目整体上移：随机数据 0.83x → 0.96x、大量重复 0.80x → 0.91x，结构化场景（近有序 / pipe organ）耗时不变。方向仍落在 0.8x~1.2x 区间内，所以判读规则不因这次改动而改变。
-
-**并发负载的影响比编译器更大。** 本机在同时跑编译与其它基准时，同一份代码、同一配置的 `sort` 全随机耗时 706 ms；停掉后台任务后用同一个可执行文件重测为 527 ms，相差 34%。基准按用例顺序依次测量四个实现，负载尖峰会系统性地压在某一个实现上（通常是排在最前的那个），因此测量时应独占机器，否则 0.9x / 1.1x 这类差异很可能只是负载分布不均造成的。
-
-由此得到的判读规则：**比值落在 0.8x~1.2x 之间时，本文不下结论**；只有差异达到数量级、或者存在结构性原因（基数排序免比较、形态识别跳过整段有序区）时，才可以认为结论跨环境成立。据此保留的稳定结论只有三类：
+判读规则：**比值落在 0.8x~1.2x 之间时不下结论**；只有差异达到数量级、或者存在结构性原因
+（基数排序免比较、形态识别跳过整段有序区）时，才可以认为结论跨环境成立。据此保留的稳定结论：
 
 1. 整型 + 默认 `std::less` 且数据无结构时，`stable_sort` 走基数排序，快一个数量级以上
 2. 近有序、pipe organ 等有结构数据上，`sort` 比 `std::sort` 快数倍到数十倍
-3. antiqsort 对抗性输入下，ACES 保持 O(n log n)（既有坏划分回退机制，也有测试断言兜底）
-
-> 以上为单机结果，不同 CPU 与编译器版本会有差异。基准程序支持任意机器复现，见下节。
+3. antiqsort 对抗性输入下，ACES 保持 O(n log n)
+4. 多线程接口在随机 / 重复数据上的加速属于数量级（基数排序 + 分片），不受比值噪声影响
 
 ---
 
@@ -439,9 +539,9 @@ ACES/
 ├── examples/
 │   └── basic.cpp           # 用法示例
 ├── tests/
-│   └── test_aces.cpp       # 断言式正确性测试 + 随机模糊 + 鲁棒性（分配失败/异常/重入）
+│   └── test_aces.cpp       # 断言式正确性测试 + 随机模糊 + 鲁棒性 + 并行接口
 ├── benchmark/
-│   ├── benchmark.cpp       # 对比基准（4 个排序接口 + 值类型/比较器 + antiqsort）
+│   ├── benchmark.cpp       # 对比基准（6 个排序接口 + 值类型/比较器 + antiqsort）
 │   ├── reference_sorts.h   # 参考实现：pdqsort / timsort / naive_qsort（仅基准用）
 │   ├── antiqsort.h         # 对抗性输入生成器（仅测试/基准用）
 │   └── adversarial.cpp     # 专门攻击路由判据的对抗性数据基准
@@ -463,44 +563,48 @@ ctest --test-dir build --output-on-failure   # 运行测试
 
 可关闭不需要的目标：`-DACES_BUILD_EXAMPLES=OFF -DACES_BUILD_TESTS=OFF -DACES_BUILD_BENCHMARK=OFF`。
 
-默认给测试/基准/示例开严格告警（`-Wall -Wextra -Wpedantic -Wshadow`，MSVC 为 `/W4`），可用 `-DACES_WARNINGS=OFF` 关闭；告警选项只作用于本仓库的开发目标，不会传播给链接 `ACES::aces` 的使用者。GCC/Clang 下可额外开 `-DACES_ENABLE_SANITIZERS=ON` 构建 ASan+UBSan 版本：
+默认给测试/基准/示例开严格告警（`-Wall -Wextra -Wpedantic -Wshadow`，MSVC 为 `/W4`），
+可用 `-DACES_WARNINGS=OFF` 关闭；告警选项只作用于本仓库的开发目标，不会传播给使用者。
+GCC/Clang 下可额外开 `-DACES_ENABLE_SANITIZERS=ON` 构建 ASan+UBSan 版本：
 
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Debug -DACES_ENABLE_SANITIZERS=ON -DACES_BUILD_BENCHMARK=OFF
 cmake --build build -j && ctest --test-dir build --output-on-failure
 ```
 
-仓库自带 `.github/workflows/ci.yml`：Linux 上 GCC/Clang × C++17/C++20 四组构建与测试，外加一组 Clang ASan+UBSan。
+仓库自带 `.github/workflows/ci.yml`：Linux 上 GCC/Clang × C++17/C++20 四组构建与测试，
+外加一组 Clang ASan+UBSan。
 
 ### 直接编译（不依赖 CMake）
 
 ```bash
 g++ examples/basic.cpp   -I. -o basic   -std=c++17 -O2
-g++ tests/test_aces.cpp  -I. -o tests   -std=c++17 -O2 && ./tests
-g++ benchmark/benchmark.cpp -I. -o bench -std=c++17 -O3 && ./bench
+g++ tests/test_aces.cpp  -I. -o tests   -std=c++17 -O2 -pthread && ./tests
+g++ benchmark/benchmark.cpp -I. -o bench -std=c++17 -O3 -pthread && ./bench
 g++ benchmark/adversarial.cpp -I. -o adv -std=c++17 -O2 && ./adv
 ```
 
-`benchmark/benchmark.cpp` 输出五组，覆盖全部五个排序接口：
+`benchmark/benchmark.cpp` 输出七组，覆盖全部排序接口：
 
 | 分组 | 对比对象 | 说明 |
 |------|----------|------|
-| `[sort]` | `std::sort` / pdqsort / timsort | 四种不稳定全排序算法横向对比，输出 `vs std` 与 `vs pdq` 两个倍率 |
-| `[stable_sort]` | `std::stable_sort` / timsort | 稳定全排序，timsort 作为同类型对照，输出 `vs std` 与 `vs tim` |
-| `[stable_sort_inplace]` | `std::stable_sort` | 默认 64 KB 小缓冲的原地稳定排序（可传 `0` 退回零分配），输出 `vs std`（对照组会申请 O(n) 缓冲） |
+| `[sort]` | `std::sort` / pdqsort / timsort | 四种不稳定全排序算法横向对比 |
+| `[stable_sort]` | `std::stable_sort` / timsort | 稳定全排序，timsort 作为同类型对照 |
+| `[stable_sort_inplace]` | `std::stable_sort` | 默认 64 KB 小缓冲的原地稳定排序 |
+| `[parallel_sort]` | ACES 串行 `sort` | 多线程分块 + 并行归并树，输出加速比 |
+| `[parallel_stable_sort]` | ACES 串行 `stable_sort` | 同上，稳定语义 |
 | `[partial_sort]` | `std::partial_sort` | 取前 k 小（k = n/1000） |
 | `[nth_element]` | `std::nth_element` | 定位中位数 |
 
-另有两个与规模无关的分组：`[类型与比较器]`（7 种类型/比较器 × 5 种形态）与 `[antiqsort]`（对抗性比较序列）。
-
-`benchmark/adversarial.cpp` 单独输出「针对路由判据的对抗性数据」两组（sort / stable_sort），每项给对抗数据与对照数据两行，并给出 `vs pdq` / `vs tim` 倍率与「代价」列，详见上文对应章节。
+另有两个与规模无关的分组：`[类型与比较器]`（7 种类型/比较器 × 5 种形态）与
+`[antiqsort]`（对抗性比较序列）。
 
 计时特性：
 
 - 单位**微秒**，`steady_clock` 单调时钟
 - 数据拷贝在计时区间之外，只测算法本身
-- 每组取 3 次运行的最快值，抗调度抖动
-- 正确性校验（含 `partial_sort` 前 k 个精确比对、`nth_element` 分区性质）在计时之外单独执行，不污染结果，出错会打印 `!! 结果错误`
+- 每组取多次运行的最快值，抗调度抖动
+- 正确性校验在计时之外单独执行，不污染结果，出错会打印 `!! 结果错误`
 
 参数 `-DSPECIAL` 只跑 N=1e7 单一规模。
 
@@ -514,38 +618,57 @@ g++ benchmark/adversarial.cpp -I. -o adv -std=c++17 -O2 && ./adv
 static_assert(std::is_base_of_v<std::random_access_iterator_tag, IteratorCategory>);
 static_assert(std::is_nothrow_move_constructible_v<T>);
 static_assert(std::is_nothrow_move_assignable_v<T>);
-// sort / nth_element 另有：
+// sort / nth_element / parallel_sort 另有：
 static_assert(std::is_copy_constructible_v<T> && std::is_copy_assignable_v<T>);
 static_assert(std::is_default_constructible_v<T>);
-// stable_sort 另有：
+// stable_sort / stable_sort_inplace / parallel_stable_sort 另有：
 static_assert(std::is_default_constructible_v<T>);
 ```
 
-移动操作必须 `noexcept`（与 STL 排序的既有契约一致）。`three_way_partition` 的 pivot 采样要拷贝元素并把 9 个样本存进一个 `T samples[9]` 数组，因此 `sort` / `nth_element` 还要求可拷贝构造、可拷贝赋值与可默认构造；`stable_sort` 的临时缓冲是 `std::vector<T>`，要求可默认构造。`stable_sort_inplace` 只在「默认小缓冲路径」需要默认构造，传 `buffer_bytes = 0` 时不对缓冲区做任何构造。
+移动操作必须 `noexcept`（与 STL 排序的既有契约一致）。`three_way_partition` 的 pivot 采样要
+拷贝元素并把 9 个样本存进一个 `T samples[9]` 数组，因此 `sort` / `nth_element` / `parallel_sort`
+还要求可拷贝构造、可拷贝赋值与可默认构造；稳定排序的临时缓冲要求可默认构造。
 
-**入口回落**：内部实现以「连续内存 + `int` 计数」为前提。以下三种情况入口自动转交 `std::sort` / `std::stable_sort`，行为与 STL 一致：
+**入口回落**：内部实现以「连续内存 + `int` 计数」为前提。以下情况入口自动转交
+`std::sort` / `std::stable_sort`，行为与 STL 一致：
 
-- 相邻元素地址不连续（如 `std::deque`）——基数排序与 ping-pong 归并直接对 `&*first` 做指针算术，不能用于分段内存
+- 相邻元素地址不连续（如 `std::deque`）
 - 区间长度超过 `INT_MAX`
-- 比较器内重入 `aces` 调用（内层若复用 `thread_local` 缓冲会让外层持有的指针失效）
+- 比较器内重入 aces 调用（内层若复用 `thread_local` 缓冲会让外层持有的指针失效）
 
-因此 `stable_sort_inplace` 的「零分配」承诺只适用于满足上述前提的常规调用；回落路径由 std 实现管理内存。不要在比较器里调用 `aces::release_buffer<T>()`：那会主动释放外层正在使用的缓冲。
+因此 `stable_sort_inplace` 的「零分配」承诺只适用于满足上述前提的常规调用。不要在比较器里
+调用 `aces::release_buffer<T>()`：那会主动释放外层正在使用的缓冲。
 
-**异常安全**：临时缓冲分配失败（`std::bad_alloc` / `std::length_error`）不会传播给调用方，库会静默降级——`sort` 退到原地 pdqsort；`stable_sort` 退到 `stable_sort_inplace`（先尝试 64 KB 小缓冲，再退到零分配版本）；`stable_sort_inplace` 直接退到零分配版本。用户比较器抛出的异常则原样传播，此时元素集合不变（只是顺序未知），不提供元素级强异常保证。
+**并行接口的额外契约**：
 
-**内存**：`sort` / `stable_sort` 需要 O(n) 的线程局部临时缓冲，只增不缩。排过超大数组后如需回收内存：
+- 工作线程不嵌套并行；比较器内重入 aces 调用时内层回落 std 实现
+- 线程创建失败不影响正确性，只会退化为部分串行
+- 工作线程中比较器抛出的异常会被捕获，在调用线程重新抛出
+- 并行接口持有一块 n 元素缓冲；内存受限时请用 `stable_sort_inplace`
+
+**异常安全**：临时缓冲分配失败（`std::bad_alloc` / `std::length_error`）不会传播给调用方，
+库会静默降级——`sort` 退到原地 pdqsort；`stable_sort` 退到 `stable_sort_inplace`；
+并行接口退到对应的串行实现。用户比较器抛出的异常则原样传播，此时元素集合不变
+（只是顺序未知），不提供元素级强异常保证。
+
+**内存**：`sort` / `stable_sort` 需要 O(n) 的线程局部临时缓冲，只增不缩。排过超大数组后
+如需回收内存：
 
 ```cpp
 aces::release_buffer<int>();
 ```
 
-`stable_sort_inplace` 只申请一块 ≤ 64 KB 的缓冲（`STABLE_INPLACE_BUFFER_BYTES`），传 `buffer_bytes = 0` 则完全不分配、额外空间只有 O(log n) 调用栈，适合内存受限或不宜再分配的场合（代价是移动次数 O(n log²n)）。
+`stable_sort_inplace` 只申请一块 ≤ 64 KB 的缓冲（`STABLE_INPLACE_BUFFER_BYTES`），
+传 `buffer_bytes = 0` 则完全不分配。并行接口的缓冲在调用结束时释放（工作线程的
+`thread_local` 缓冲随线程销毁一起回收）。
 
-**线程安全**：缓冲是 `thread_local`，不同线程各自持有，互不干扰。
+**线程安全**：串行接口的缓冲是 `thread_local`，不同线程各自持有；并行接口只读写互不相交的
+分片，不使用共享可变状态。
 
 **迭代器**：要求随机访问迭代器（`std::vector` / `std::array` / 原生指针等）。
 
-**不适用场景**：`nth_element` 在重复值极多的数据上依赖 DNF 划分；`partial_sort` 为堆实现，不针对近有序数据优化。
+**不适用场景**：`nth_element` 在重复值极多的数据上依赖 DNF 划分；`partial_sort` 为堆实现，
+不针对近有序数据优化；并行接口在 n < 256K 时等价于串行，小数组不要用它。
 
 ---
 
@@ -553,7 +676,15 @@ aces::release_buffer<int>();
 
 **Q：能直接替换 `std::sort` 吗？**
 
-可以，接口形态一致且不要求额外链接。`sort` 是不稳定的，若业务依赖相等元素顺序，请改用 `stable_sort`。
+可以，接口形态一致且不要求额外链接。`sort` 是不稳定的，若业务依赖相等元素顺序，请改用
+`stable_sort`。
+
+**Q：`parallel_sort` 一定更快吗？**
+
+不一定。它只在「规模足够大 + 数据适合」时才占优：随机 / 重复密集的整型数据走并行基数排序，
+相对串行有数量级提升；近有序与扰动 pipe organ 有 2~5 倍；而 pipe organ 这类只需一两趟搬运的
+结构、以及 n < 256K 的小数组，并行会多出探测或线程开销，实现会自动交回串行（约 0.7~1.0x）。
+对延迟敏感且数据量不大的场景，直接用串行接口。
 
 **Q：为什么排过 1 亿个元素后内存没降下来？**
 
@@ -561,15 +692,27 @@ aces::release_buffer<int>();
 
 **Q：`stable_sort_inplace` 与 `stable_sort` 怎么选？**
 
-默认用 `stable_sort`，它内部还有基数排序路径与 run 归并，快一个量级到数倍。内存受限时用 `stable_sort_inplace`：结果完全一致（同样稳定、逐元素相同），默认只用一块 64 KB 小缓冲，随机数据约为 `std::stable_sort` 的 0.88x；若连这块缓冲都不能分配，传 `0` 得到纯旋转版本——零堆分配，但无结构数据上约慢 3~4 倍。已升序、严格递减这两条快路径在两种模式下都仍领先 `std::stable_sort` 20 倍以上。
+默认用 `stable_sort`，它内部还有基数排序路径与 run 归并，快一个量级到数倍。内存受限时用
+`stable_sort_inplace`：结果完全一致（同样稳定、逐元素相同），默认只用一块 64 KB 小缓冲，
+随机数据约为 `std::stable_sort` 的 0.88x；若连这块缓冲都不能分配，传 `0` 得到纯旋转版本。
+
+**Q：并行接口的线程数怎么定？**
+
+默认传 `0` 让它自动收敛即可：上限是 `hardware_concurrency()`，同时受 64 线程与
+「每线程至少 128K 元素」约束。只有在明确知道机器负载（例如同机还跑着其他服务）时，
+才需要显式传一个更小的线程数。
 
 **Q：我的自定义类型要满足什么条件？**
 
-移动构造与移动赋值必须 `noexcept`，否则编译期报错。用 `sort` / `nth_element` 时还要求可拷贝构造、可拷贝赋值与可默认构造（pivot 采样要拷贝元素）；`stable_sort` 要求可默认构造（临时缓冲）。若类型只可移动、不可拷贝，请改用 `std::sort`，或只调用 `stable_sort_inplace(..., 0)`（零分配路径不需要默认构造）。若是大对象（如含 `std::string` 的结构体），额外移动开销可能变大，可考虑先排序索引。
+移动构造与移动赋值必须 `noexcept`。用 `sort` / `nth_element` / `parallel_sort` 时还要求可拷贝
+构造、可拷贝赋值与可默认构造；稳定排序要求可默认构造。若类型只可移动、不可拷贝，请改用
+`std::sort`，或只调用 `stable_sort_inplace(..., 0)`。
 
 **Q：数据完全随机，用它有意义吗？**
 
-`sort` 在全随机数据上收益有限（约 1.04x），ACES 的价值集中在近有序、含长有序段、大量重复、pipe organ 等结构化形态。但 `stable_sort` 例外：整型键在全随机数据上走基数排序，也能快约 9 倍。
+串行 `sort` 在全随机数据上收益有限（约 1.04x），ACES 的价值集中在近有序、含长有序段、
+大量重复、pipe organ 等结构化形态；`stable_sort` 例外（整型键走基数排序，快约 9 倍）。
+需要多线程时，`parallel_sort` 在随机整型数据上可快一个数量级。
 
 ---
 
