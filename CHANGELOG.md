@@ -2,6 +2,27 @@
 
 本项目遵循语义化版本：主版本号用于不兼容的接口变更，次版本号用于新增功能与性能改进，修订号用于缺陷修复以及测试、基准、文档等不改变库行为的改动。
 
+## 1.23.1
+
+### 并行基准改为「并行对并行」
+
+1.23.0 的并行基准只跟 ACES 自己的串行接口比，读者无法判断并行实现的相对水平。这一版把对照改成**并行实现**：
+
+- `benchmark/benchmark.cpp`：`[parallel_sort]` / `[parallel_stable_sort]` 两组的对照改为
+  `__gnu_parallel::sort` / `__gnu_parallel::stable_sort`（GCC 的 GNU parallel mode，
+  OpenMP 多线程），并保留 ACES 串行列作参考；倍率列 `vs 参考` = 参考并行耗时 / ACES 并行耗时。
+- 编译期开关 `ACES_HAVE_GNU_PARALLEL`：CMake 在 GCC + OpenMP 可用时自动定义并链接
+  `OpenMP::OpenMP_CXX`；其它编译器退回 `benchmark/reference_sorts.h` 新增的
+  `parallel_ref`（各线程用串行参考实现排好分块，再逐层串行两两归并）。
+- 顺带修正 `timsort_ref::binary_insertion` 用 `lower_bound` 导致参考实现本身不稳定的问题，
+  改为 `upper_bound`（与库内 1.17.0 的修复同源）。
+- README 的并行性能表改为「ACES 并行 vs 参考并行」。
+
+实测（N=1e7、`int`、20 线程、GNU parallel mode）：随机数据 ACES 快 2.2 倍（不稳定）/
+2.6 倍（稳定），完全有序快 4.1 / 6.9 倍，完全逆序快 4.0 / 4.3 倍，重复值 1.6~2.3 倍；
+近有序与高有序上参考实现更快（ACES 约为其 0.56~0.77 倍），pipe organ 基本持平（0.92~0.97x）。
+README 已如实记录这些落后项及其原因（参考实现的多路归并对长 run 更省）。
+
 ## 1.23.0
 
 ### 并行接口：parallel_sort / parallel_stable_sort
@@ -52,7 +73,7 @@ Linux 需加 `-pthread`（Windows 无需额外选项）。
 **测试与基准。** `tests/test_aces.cpp` 新增「并行接口」分组：线程数 1/2/0、五种数据形态、
 稳定语义、字符串与降序比较器、小数组串行回落、deque 回落、分配失败降级、
 工作线程异常传播。`benchmark/benchmark.cpp` 新增 `[parallel_sort]` /
-`[parallel_stable_sort]` 两组，与本机串行实现对比并输出加速比。测试的分配计数器改为
+`[parallel_stable_sort]` 两组（1.23.1 起对照改为并行参考实现），与本机参考实现对比并输出倍率。测试的分配计数器改为
 `std::atomic`，以适配工作线程并发分配。
 
 ## 1.22.0

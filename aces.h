@@ -92,8 +92,8 @@
 // ==================== Version ====================
 #define ACES_VERSION_MAJOR   1
 #define ACES_VERSION_MINOR   23
-#define ACES_VERSION_PATCH    0
-#define ACES_VERSION_STRING "1.23.0"
+#define ACES_VERSION_PATCH    1
+#define ACES_VERSION_STRING "1.23.1"
 #define ACES_BUILD_DATE      __DATE__
 
 namespace aces {

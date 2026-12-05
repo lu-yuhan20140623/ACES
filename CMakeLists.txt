@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.14)
 
 project(ACES
-        VERSION 1.23.0
+        VERSION 1.23.1
         DESCRIPTION "Almost-sorted Optimization Sorting Library (header-only)"
         LANGUAGES CXX)
 
@@ -75,6 +75,15 @@ if(ACES_BUILD_BENCHMARK)
     add_executable(aces_benchmark benchmark/benchmark.cpp)
     target_link_libraries(aces_benchmark PRIVATE ACES::aces)
     target_compile_options(aces_benchmark PRIVATE ${ACES_DEV_WARNINGS})
+
+    # GNU parallel mode 作为并行接口的对照实现（仅 GCC 提供 <parallel/algorithm>）
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        find_package(OpenMP COMPONENTS CXX)
+        if(OpenMP_CXX_FOUND)
+            target_link_libraries(aces_benchmark PRIVATE OpenMP::OpenMP_CXX)
+            target_compile_definitions(aces_benchmark PRIVATE ACES_HAVE_GNU_PARALLEL)
+        endif()
+    endif()
 
     add_executable(aces_adversarial benchmark/adversarial.cpp)
     target_link_libraries(aces_adversarial PRIVATE ACES::aces)

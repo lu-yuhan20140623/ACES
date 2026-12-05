@@ -1,10 +1,11 @@
 #pragma once
-// 参考算法：pdqsort / timsort / naive_qsort
+// 参考算法：pdqsort / timsort / naive_qsort / 分块并行归并
 // 仅供基准与对抗性测试使用，不属于 ACES 库本体。
 
 #include <algorithm>
 #include <cstddef>
 #include <iterator>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -174,7 +175,8 @@ void binary_insertion(Iter begin, Iter end, Compare comp) {
     using T = typename std::iterator_traits<Iter>::value_type;
     for (Iter cur = begin + 1; cur != end; ++cur) {
         T val = std::move(*cur);
-        Iter pos = std::lower_bound(begin, cur, val, comp);
+        // 必须用 upper_bound：lower_bound 会把新元素插到相等元素之前，稳定排序立刻失效
+        Iter pos = std::upper_bound(begin, cur, val, comp);
         for (Iter p = cur; p > pos; --p) *p = std::move(*(p - 1));
         *pos = std::move(val);
     }
@@ -310,3 +312,77 @@ void sort(T* a, int n, Comp comp) {
 }
 
 } // namespace naive_qsort
+
+// ==================== 参考算法：分块并行归并（仅基准用） ====================
+// 编译器不提供 GNU parallel mode（<parallel/algorithm> + OpenMP）时的并行对照。
+// 代表最常见的「手写并行排序」：各线程用串行参考实现排好自己的分块，再逐层串行两两归并。
+// 并行度只存在于分块排序阶段，归并阶段是单线程的——ACES 的并行归并树正是为了消掉这部分。
+namespace parallel_ref {
+
+inline int default_threads() {
+    unsigned hw = std::thread::hardware_concurrency();
+    return hw ? static_cast<int>(hw) : 1;
+}
+
+template <class T, class SerialSort>
+void sort_with(std::vector<T>& v, int threads, SerialSort serial_sort) {
+    const int n = static_cast<int>(v.size());
+    if (n < 2) return;
+    if (threads <= 1 || n < (1 << 16)) {
+        serial_sort(v.begin(), v.end());
+        return;
+    }
+
+    const int chunk = (n + threads - 1) / threads;
+
+    // 分块排序：主线程做第 0 块，其余块交给工作线程
+    std::vector<std::thread> pool;
+    try {
+        for (int w = 1; w < threads; ++w) {
+            const int lo = w * chunk;
+            const int hi = std::min(n, lo + chunk);
+            if (lo >= hi) break;
+            pool.emplace_back([&v, lo, hi, serial_sort] {
+                serial_sort(v.begin() + lo, v.begin() + hi);
+            });
+        }
+    } catch (...) {
+        // 线程创建失败：已启动的块仍会执行，剩余块由主线程补完
+    }
+    serial_sort(v.begin(), v.begin() + std::min(n, chunk));
+    for (auto& t : pool) t.join();
+    for (int w = static_cast<int>(pool.size()) + 1; w < threads; ++w) {
+        const int lo = w * chunk;
+        const int hi = std::min(n, lo + chunk);
+        if (lo >= hi) break;
+        serial_sort(v.begin() + lo, v.begin() + hi);
+    }
+
+    // 串行的自底向上两两归并（std::merge 对相等元素先取左段，稳定）
+    std::vector<T> buffer(v.size());
+    T* src = v.data();
+    T* dst = buffer.data();
+    for (int width = chunk; width < n; width *= 2) {
+        for (int lo = 0; lo < n; lo += 2 * width) {
+            const int mid = std::min(n, lo + width);
+            const int hi  = std::min(n, lo + 2 * width);
+            std::merge(src + lo, src + mid, src + mid, src + hi, dst + lo);
+        }
+        std::swap(src, dst);
+    }
+    if (src != v.data()) std::copy(src, src + n, v.begin());
+}
+
+template <class T, class Compare>
+void sort(std::vector<T>& v, Compare comp, int threads = 0) {
+    if (threads <= 0) threads = default_threads();
+    sort_with(v, threads, [comp](auto first, auto last) { pdqsort_ref::sort(first, last, comp); });
+}
+
+template <class T, class Compare>
+void stable_sort(std::vector<T>& v, Compare comp, int threads = 0) {
+    if (threads <= 0) threads = default_threads();
+    sort_with(v, threads, [comp](auto first, auto last) { timsort_ref::sort(first, last, comp); });
+}
+
+} // namespace parallel_ref

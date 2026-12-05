@@ -14,7 +14,7 @@ Header-only C++ 排序库，面向**近有序 / 结构化**数据优化，在全
   整型无结构数据走并行基数排序
 - 另提供 `partial_sort` / `nth_element`
 
-当前版本 **1.23.0**，变更见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本 **1.23.1**，变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
@@ -194,32 +194,43 @@ pipe organ 采样做候选，再用真实 run 计数确认——被扰动过的 
 
 ### 性能
 
-N=1e7、`int`、20 硬件线程、GCC `-O3`，下表为**并行 / ACES 串行**的加速比（三次运行的范围）：
+并行接口与**并行实现**比较才有意义。下表的对照是 GCC 的 GNU parallel mode
+（`__gnu_parallel::sort` / `__gnu_parallel::stable_sort`，OpenMP，20 线程），
+N=1e7、`int`、`-O3`，同一进程内交替测量。`vs 参考` = 参考并行耗时 / ACES 并行耗时，
+大于 1 表示 ACES 更快。
 
-| 场景 | `parallel_sort` | `parallel_stable_sort` |
-|------|-----------------|------------------------|
-| 完全随机 | **20x ~ 30x**（基数对 pdqsort） | **2.7x ~ 3.7x** |
-| 完全有序 | 1.0x | 1.0x |
-| 几乎有序(1%交换) | 2.4x ~ 2.5x | 2.9x ~ 3.9x |
-| 高度有序(0.1%交换) | 2.1x ~ 2.7x | 1.4x ~ 1.7x |
-| 完全逆序 | 1.0x | 1.0x |
-| 大量重复(100值) | 10x ~ 12x | 0.95x ~ 1.1x |
-| 少量重复(10值) | 6.8x ~ 8.3x | 0.95x ~ 1.0x |
-| 锯齿(period=4) | 4.6x ~ 5.8x | 0.95x ~ 1.25x |
-| pipe organ | 0.63x ~ 0.67x（交回串行） | 0.72x ~ 0.80x（交回串行） |
-| 扰动 pipe organ(0.1%) | 2.8x ~ 3.4x | 1.6x ~ 2.0x |
-| 扰动 pipe organ(1%) | 4.2x ~ 5.1x | 3.8x ~ 5.5x |
+| 场景 | ACES `parallel_sort` | GNU parallel sort | vs 参考 | ACES `parallel_stable_sort` | GNU parallel stable | vs 参考 |
+|------|----------------------|-------------------|---------|-----------------------------|---------------------|---------|
+| 完全随机 | **34.2 ms** | 73.5 ms | **2.15x** | **33.6 ms** | 88.9 ms | **2.64x** |
+| 完全有序 | **3.8 ms** | 15.6 ms | **4.14x** | **3.1 ms** | 21.3 ms | **6.85x** |
+| 几乎有序(1%交换) | 62.3 ms | **45.6 ms** | 0.73x | 56.9 ms | **31.6 ms** | 0.56x |
+| 高度有序(0.1%交换) | **38.7 ms** | 52.5 ms | 1.36x | 42.4 ms | **32.7 ms** | 0.77x |
+| 完全逆序 | **4.7 ms** | 19.0 ms | **4.01x** | **4.4 ms** | 19.2 ms | **4.34x** |
+| 大量重复(100值) | **21.2 ms** | 34.6 ms | 1.63x | **28.6 ms** | 48.5 ms | 1.70x |
+| 少量重复(10值) | **17.3 ms** | 27.2 ms | 1.58x | **16.0 ms** | 37.3 ms | 2.34x |
+| 锯齿(period=4) | **16.6 ms** | 25.3 ms | 1.53x | **24.8 ms** | 51.6 ms | 2.08x |
+| pipe organ | 18.6 ms | **17.1 ms** | 0.92x | **23.0 ms** | 22.3 ms | 0.97x |
+| 扰动 pipe organ(0.1%) | **32.7 ms** | 51.2 ms | 1.56x | 38.0 ms | **32.9 ms** | 0.87x |
+| 扰动 pipe organ(1%) | **34.2 ms** | 38.5 ms | 1.12x | 34.8 ms | **31.0 ms** | 0.89x |
 
 要点：
 
-- **整型随机 / 重复数据是最大受益者**：`parallel_sort` 走并行基数排序，相对串行 pdqsort
-  快一个数量级；`parallel_stable_sort` 受内存带宽限制，仍稳定在 3 倍上下
-- **结构化数据加速来自分块**：近有序、扰动 pipe organ 的分块内排序是串行最优路径，
-  归并树只多出 ⌈log₂p⌉ 轮搬运，因此保持 2~5 倍
-- **pipe organ 交回串行后约 0.7x**：多出的只有形态探测的一趟扫描，绝对耗时仍在十毫秒级；
-  这类数据本就不需要并行
-- **规模较小时收益收敛**：N=1e6 时随机 `parallel_sort` 约 8x、`parallel_stable_sort` 约 2x，
-  结构化数据因线程开销可能低于 1x；N<256K 自动走串行，与串行接口等价
+- **无结构数据 ACES 明显领先**：随机、重复值、锯齿上 `parallel_sort` 领先 1.5~2.2 倍
+  （并行 LSD 基数排序免比较），`parallel_stable_sort` 领先 1.7~2.6 倍
+- **已排序 / 逆序领先更多（4~7 倍）**：ACES 用 O(n) 扫描直接返回或整体翻转，
+  参考实现仍要走完整的并行归并流程
+- **结构化数据上参考实现更快**：近有序 1%、高度有序与扰动 pipe organ 的稳定性对照组，
+  ACES 只有参考的 0.56~0.89 倍。原因是 GNU parallel mode 用并行**多路**归并，
+  长 run 数据只需很少几轮搬运；ACES 的「分块 + 二分归并树」要做 ⌈log₂p⌉ 轮全量搬运，
+  每轮都是 2n 访存，结构化数据上这部分成为主要成本
+- **pipe organ 基本持平**：不稳定组 0.92x（交回串行，多出形态探测的一趟扫描），稳定组 0.97x
+- 相对 ACES **串行**接口，`parallel_sort` 在随机数据上快 20~30 倍、重复值 6~12 倍，
+  `parallel_stable_sort` 随机与近有序约 3 倍（同一台 20 线程机器）
+- 这是单机、单编译器、20 线程的结果；线程数、内存带宽与编译器实现都会改变幅度，
+  尤其「近有序」这类比值接近 1 的项不宜跨环境引用
+
+> 表中 ACES 的数值为一次运行，参考实现为同进程交替测量。基准程序支持任意机器复现，
+> 没有 GNU parallel mode 的编译器会退回 `benchmark/reference_sorts.h` 中的分块并行归并作对照。
 
 ---
 
@@ -542,7 +553,7 @@ ACES/
 │   └── test_aces.cpp       # 断言式正确性测试 + 随机模糊 + 鲁棒性 + 并行接口
 ├── benchmark/
 │   ├── benchmark.cpp       # 对比基准（6 个排序接口 + 值类型/比较器 + antiqsort）
-│   ├── reference_sorts.h   # 参考实现：pdqsort / timsort / naive_qsort（仅基准用）
+│   ├── reference_sorts.h   # 参考实现：pdqsort / timsort / naive_qsort / 分块并行归并
 │   ├── antiqsort.h         # 对抗性输入生成器（仅测试/基准用）
 │   └── adversarial.cpp     # 专门攻击路由判据的对抗性数据基准
 ├── CHANGELOG.md
@@ -580,9 +591,13 @@ cmake --build build -j && ctest --test-dir build --output-on-failure
 ```bash
 g++ examples/basic.cpp   -I. -o basic   -std=c++17 -O2
 g++ tests/test_aces.cpp  -I. -o tests   -std=c++17 -O2 -pthread && ./tests
-g++ benchmark/benchmark.cpp -I. -o bench -std=c++17 -O3 -pthread && ./bench
+g++ benchmark/benchmark.cpp -I. -o bench -std=c++17 -O3 -pthread \
+    -fopenmp -DACES_HAVE_GNU_PARALLEL && ./bench
 g++ benchmark/adversarial.cpp -I. -o adv -std=c++17 -O2 && ./adv
 ```
+
+`-fopenmp -DACES_HAVE_GNU_PARALLEL` 让基准用 GNU parallel mode 作并行对照；
+不加时退回 `reference_sorts.h` 的分块并行归并。
 
 `benchmark/benchmark.cpp` 输出七组，覆盖全部排序接口：
 
@@ -591,8 +606,8 @@ g++ benchmark/adversarial.cpp -I. -o adv -std=c++17 -O2 && ./adv
 | `[sort]` | `std::sort` / pdqsort / timsort | 四种不稳定全排序算法横向对比 |
 | `[stable_sort]` | `std::stable_sort` / timsort | 稳定全排序，timsort 作为同类型对照 |
 | `[stable_sort_inplace]` | `std::stable_sort` | 默认 64 KB 小缓冲的原地稳定排序 |
-| `[parallel_sort]` | ACES 串行 `sort` | 多线程分块 + 并行归并树，输出加速比 |
-| `[parallel_stable_sort]` | ACES 串行 `stable_sort` | 同上，稳定语义 |
+| `[parallel_sort]` | GNU parallel sort（无则分块并行归并） | 多线程不稳定排序，并行对并行 |
+| `[parallel_stable_sort]` | GNU parallel stable_sort（同上） | 多线程稳定排序，并行对并行 |
 | `[partial_sort]` | `std::partial_sort` | 取前 k 小（k = n/1000） |
 | `[nth_element]` | `std::nth_element` | 定位中位数 |
 

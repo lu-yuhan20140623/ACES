@@ -41,6 +41,15 @@
 
 #include "reference_sorts.h"
 
+// GNU parallel mode（<parallel/algorithm> + OpenMP）作为并行接口的对照实现。
+// 由 CMake 在 GCC + OpenMP 可用时定义 ACES_HAVE_GNU_PARALLEL；直接编译时加
+// -fopenmp -DACES_HAVE_GNU_PARALLEL 启用，否则退回 benchmark/reference_sorts.h
+// 里的分块并行归并。
+#if defined(ACES_HAVE_GNU_PARALLEL)
+    #include <parallel/algorithm>
+    #include <omp.h>
+#endif
+
 // ==================== Benchmark 测试框架 ====================
 
 // 计时统一使用 steady_clock（单调时钟，不受系统时间调整影响），单位微秒
@@ -628,17 +637,44 @@ int main(int argc, char** argv) {
         }
         printf("\n");
 
-        // ==================== 2c. parallel：多线程扩展 ====================
-        // 分块排序 + 并行归并树；对照为同一份数据上的串行接口，倍率 = 串行 / 并行。
-        // 小于 PARALLEL_MIN_SIZE 的规模由接口内部回落串行，倍率应接近 1。
+        // ==================== 2c. parallel：并行 vs 并行 ====================
+        // 并行接口应当与并行实现比较。参考实现优先用 GCC 的 GNU parallel mode
+        // （__gnu_parallel::sort / stable_sort，需 -fopenmp）；没有时退回
+        // reference_sorts.h 中的分块并行归并（各线程排好分块 + 串行归并）。
+        // 倍率 = 参考并行耗时 / ACES 并行耗时，>1 表示 ACES 更快。
         {
             unsigned hw = std::thread::hardware_concurrency();
             std::size_t threads = hw ? hw : 1;
 
-            printf("[parallel_sort] 不稳定多线程（%zu 线程，分块排序 + 归并树）—— 并行 / 串行\n",
-                   threads);
-            printf("%-22s %11s %11s %9s\n", "TestCase", "并行", "串行", "加速比");
-            printf("------------------------------------------------------\n");
+#if defined(ACES_HAVE_GNU_PARALLEL)
+            omp_set_num_threads(static_cast<int>(threads));
+            const char* ref_name = "GNU并行";
+#else
+            const char* ref_name = "参考并行";
+#endif
+
+            auto ref_sort = [threads](std::vector<int>& v) {
+#if defined(ACES_HAVE_GNU_PARALLEL)
+                (void)threads;
+                __gnu_parallel::sort(v.begin(), v.end());
+#else
+                parallel_ref::sort(v, std::less<int>{}, static_cast<int>(threads));
+#endif
+            };
+            auto ref_stable_sort = [threads](std::vector<int>& v) {
+#if defined(ACES_HAVE_GNU_PARALLEL)
+                (void)threads;
+                __gnu_parallel::stable_sort(v.begin(), v.end());
+#else
+                parallel_ref::stable_sort(v, std::less<int>{}, static_cast<int>(threads));
+#endif
+            };
+
+            printf("[parallel_sort] 不稳定多线程（%zu 线程）—— ACES / %s\n",
+                   threads, ref_name);
+            printf("%-22s %11s %11s %9s %11s\n",
+                   "TestCase", "ACES并行", "参考并行", "vs 参考", "ACES串行");
+            printf("--------------------------------------------------------------------------\n");
 
             for (DataType type : test_cases) {
                 auto data = generate_data(type, n, rng);
@@ -649,20 +685,25 @@ int main(int argc, char** argv) {
                 auto f_ser = [](std::vector<int>& v) { aces::sort(v.begin(), v.end()); };
 
                 verify(data, f_par, CheckSorted, "ACES parallel_sort");
+                verify(data, ref_sort, CheckSorted, "参考 parallel sort");
                 verify(data, f_ser, CheckSorted, "ACES sort");
 
                 double t_par = measure_us(data, f_par, runs, warmup);
+                double t_ref = measure_us(data, ref_sort, runs, warmup);
                 double t_ser = measure_us(data, f_ser, runs, warmup);
 
-                printf("%-22s %11s %11s %8s\n",
-                       get_type_name(type), us_text(t_par).c_str(), us_text(t_ser).c_str(),
-                       ratio_text(t_ser, t_par).c_str());
+                printf("%-22s %11s %11s %8s %11s\n",
+                       get_type_name(type), us_text(t_par).c_str(),
+                       us_text(t_ref).c_str(), ratio_text(t_ref, t_par).c_str(),
+                       us_text(t_ser).c_str());
             }
             printf("\n");
 
-            printf("[parallel_stable_sort] 稳定多线程（%zu 线程）—— 并行 / 串行\n", threads);
-            printf("%-22s %11s %11s %9s\n", "TestCase", "并行", "串行", "加速比");
-            printf("------------------------------------------------------\n");
+            printf("[parallel_stable_sort] 稳定多线程（%zu 线程）—— ACES / %s\n",
+                   threads, ref_name);
+            printf("%-22s %11s %11s %9s %11s\n",
+                   "TestCase", "ACES并行", "参考并行", "vs 参考", "ACES串行");
+            printf("--------------------------------------------------------------------------\n");
 
             for (DataType type : test_cases) {
                 auto data = generate_data(type, n, rng);
@@ -673,14 +714,17 @@ int main(int argc, char** argv) {
                 auto f_ser = [](std::vector<int>& v) { aces::stable_sort(v.begin(), v.end()); };
 
                 verify(data, f_par, CheckSorted, "ACES parallel_stable_sort");
+                verify(data, ref_stable_sort, CheckSorted, "参考 parallel stable sort");
                 verify(data, f_ser, CheckSorted, "ACES stable_sort");
 
                 double t_par = measure_us(data, f_par, runs, warmup);
+                double t_ref = measure_us(data, ref_stable_sort, runs, warmup);
                 double t_ser = measure_us(data, f_ser, runs, warmup);
 
-                printf("%-22s %11s %11s %8s\n",
-                       get_type_name(type), us_text(t_par).c_str(), us_text(t_ser).c_str(),
-                       ratio_text(t_ser, t_par).c_str());
+                printf("%-22s %11s %11s %8s %11s\n",
+                       get_type_name(type), us_text(t_par).c_str(),
+                       us_text(t_ref).c_str(), ratio_text(t_ref, t_par).c_str(),
+                       us_text(t_ser).c_str());
             }
             printf("\n");
         }
