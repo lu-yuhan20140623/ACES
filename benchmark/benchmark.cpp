@@ -349,6 +349,14 @@ const char* get_type_name(DataType type) {
     }
 }
 
+// 全部 11 种数据形态：各分组统一使用，保证覆盖与不稳定全排序一致
+inline std::vector<DataType> all_shapes() {
+    return {DataType::RANDOM, DataType::SORTED, DataType::ALMOST_SORTED,
+            DataType::HIGHLY_SORTED, DataType::REVERSED, DataType::MANY_DUP,
+            DataType::FEW_DUP, DataType::SAWTOOTH, DataType::PIPE_ORGAN,
+            DataType::PERTURB_PO_01, DataType::PERTURB_PO_1};
+}
+
 // ---------- 分组 5：不同值类型与比较器 ----------
 template <typename T, typename Comp>
 void run_type_combo(const char* label,
@@ -400,10 +408,7 @@ void run_type_combo(const char* label,
 }
 
 void bench_types(int n) {
-    const std::vector<DataType> shapes = {
-        DataType::RANDOM, DataType::SORTED, DataType::ALMOST_SORTED,
-        DataType::MANY_DUP, DataType::PIPE_ORGAN
-    };
+    const std::vector<DataType> shapes = all_shapes();
 
     std::mt19937 rng(1234);
     std::vector<std::vector<int>> keys;
@@ -429,6 +434,330 @@ void bench_types(int n) {
     run_type_combo<int>("int / 按低 8 位比较", shapes, keys,
                         [](int a, int b) { return (a & 0xFF) < (b & 0xFF); },
                         runs, warmup);
+    printf("\n");
+}
+
+// ---------- 分组 5b：并行接口的类型 / 比较器矩阵 ----------
+// 与不稳定的类型矩阵同口径：11 种形态 × 7 种类型/比较器，同时给出并行与串行参照。
+template <typename T, typename Comp>
+void run_parallel_type_combo(const char* label,
+                             const std::vector<DataType>& shapes,
+                             const std::vector<std::vector<int>>& keys_by_shape,
+                             Comp comp, int runs, int warmup) {
+    for (size_t s = 0; s < shapes.size(); ++s) {
+        std::vector<T> data = make_typed<T>(keys_by_shape[s]);
+
+        auto f_par  = [comp](std::vector<T>& v) { aces::parallel_sort(v.begin(), v.end(), comp); };
+        auto f_pst  = [comp](std::vector<T>& v) { aces::parallel_stable_sort(v.begin(), v.end(), comp); };
+        auto f_ser  = [comp](std::vector<T>& v) { aces::sort(v.begin(), v.end(), comp); };
+        auto f_sser = [comp](std::vector<T>& v) { aces::stable_sort(v.begin(), v.end(), comp); };
+
+        auto check_sort = [comp](const std::vector<T>& v) {
+            if constexpr (std::is_same<T, Record>::value) {
+                (void)comp;
+                return CheckRecordByKey(v);
+            } else {
+                return std::is_sorted(v.begin(), v.end(), comp);
+            }
+        };
+        auto check_stable = [comp](const std::vector<T>& v) {
+            if constexpr (std::is_same<T, Record>::value) {
+                (void)comp;
+                return CheckRecordStable(v);
+            } else {
+                return std::is_sorted(v.begin(), v.end(), comp);
+            }
+        };
+
+        verify_typed(data, f_par,  check_sort,   "ACES parallel_sort");
+        verify_typed(data, f_pst,  check_stable, "ACES parallel_stable_sort");
+        verify_typed(data, f_ser,  check_sort,   "ACES sort");
+        verify_typed(data, f_sser, check_stable, "ACES stable_sort");
+
+        double tp  = measure_typed_us(data, f_par,  runs, warmup);
+        double tps = measure_typed_us(data, f_pst,  runs, warmup);
+        double ts  = measure_typed_us(data, f_ser,  runs, warmup);
+        double tss = measure_typed_us(data, f_sser, runs, warmup);
+
+        printf("%-24s %-20s %11s %11s %11s %11s\n",
+               label, get_type_name(shapes[s]),
+               us_text(tp).c_str(), us_text(tps).c_str(),
+               us_text(ts).c_str(), us_text(tss).c_str());
+    }
+}
+
+void bench_parallel_types(int n) {
+    const std::vector<DataType> shapes = all_shapes();
+    std::mt19937 rng(4321);
+    std::vector<std::vector<int>> keys;
+    keys.reserve(shapes.size());
+    for (DataType s : shapes) keys.push_back(generate_data(s, n, rng));
+
+    const int runs = 2;
+    const int warmup = 1;
+
+    printf("[parallel 类型与比较器] N=%d —— 并行接口在不同值类型 / 比较器下\n", n);
+    printf("%-24s %-20s %11s %11s %11s %11s\n",
+           "类型 / 比较器", "场景", "par sort", "par stable", "ser sort", "ser stable");
+    printf("------------------------------------------------------------------------------------------\n");
+
+    run_parallel_type_combo<int>("int / std::less<>", shapes, keys, std::less<>{}, runs, warmup);
+    run_parallel_type_combo<long long>("long long / std::less<>", shapes, keys, std::less<>{}, runs, warmup);
+    run_parallel_type_combo<double>("double / std::less<>", shapes, keys, std::less<>{}, runs, warmup);
+    run_parallel_type_combo<std::string>("std::string / std::less<>", shapes, keys, std::less<>{}, runs, warmup);
+    run_parallel_type_combo<Record>("Record / 按 key 比较", shapes, keys,
+                                    [](const Record& a, const Record& b) { return a.key < b.key; },
+                                    runs, warmup);
+    run_parallel_type_combo<int>("int / std::greater<>", shapes, keys, std::greater<>{}, runs, warmup);
+    run_parallel_type_combo<int>("int / 按低 8 位比较", shapes, keys,
+                                 [](int a, int b) { return (a & 0xFF) < (b & 0xFF); },
+                                 runs, warmup);
+    printf("\n");
+}
+
+// ---------- 分组 2d：stable_sort_inplace 的缓冲预算路线 ----------
+// 0 字节 = 纯旋转（零分配）、4 KB / 64 KB(默认) = 小缓冲归并、整个数组 = 一次性归并。
+inline std::string bytes_text(std::size_t b) {
+    char buf[32];
+    if (b == 0) return "0(纯旋转)";
+    if (b >= (std::size_t(1) << 20)) {
+        std::snprintf(buf, sizeof buf, "%.1f MB", double(b) / 1048576.0);
+    } else if (b >= 1024) {
+        std::snprintf(buf, sizeof buf, "%zu KB", b / 1024);
+    } else {
+        std::snprintf(buf, sizeof buf, "%zu B", b);
+    }
+    return buf;
+}
+
+void bench_inplace_buffers() {
+    const int n = 300000;
+    const std::vector<DataType> shapes = {
+        DataType::RANDOM, DataType::ALMOST_SORTED, DataType::MANY_DUP,
+        DataType::PIPE_ORGAN, DataType::SORTED
+    };
+    const std::vector<std::size_t> budgets = {
+        0, 4096, 65536, static_cast<std::size_t>(n) * sizeof(int)
+    };
+    std::mt19937 rng(2468);
+    const int runs = 2;
+    const int warmup = 1;
+
+    printf("[stable_sort_inplace 缓冲预算] N=%d —— 0(纯旋转) / 4 KB / 64 KB(默认) / 整个数组\n", n);
+    printf("%-22s %12s %11s %11s %9s\n", "TestCase", "缓冲", "ACES", "std", "vs std");
+    printf("-----------------------------------------------------------------------\n");
+
+    for (DataType type : shapes) {
+        auto data = generate_data(type, n, rng);
+
+        auto f_std = [](std::vector<int>& v) { std::stable_sort(v.begin(), v.end()); };
+        verify(data, f_std, CheckSorted, "std::stable_sort");
+        double t_std = measure_us(data, f_std, runs, warmup);
+
+        for (std::size_t bytes : budgets) {
+            auto f = [bytes](std::vector<int>& v) {
+                aces::stable_sort_inplace(v.begin(), v.end(), bytes);
+            };
+            verify(data, f, CheckSorted, "ACES stable_sort_inplace");
+            double t = measure_us(data, f, runs, warmup);
+            printf("%-22s %12s %11s %11s %8s\n",
+                   get_type_name(type), bytes_text(bytes).c_str(),
+                   us_text(t).c_str(), us_text(t_std).c_str(),
+                   ratio_text(t_std, t).c_str());
+        }
+    }
+    printf("\n");
+}
+
+// ---------- 分组 3b / 4b：partial_sort 与 nth_element 的参数扫描 ----------
+// partial_sort 的 k 从 1 到 n/2，nth_element 的位置从 0 到 n-1：
+// 覆盖「小顶堆筛选」与「快速选择 + 前缀排序」的各个区间。
+void bench_selection_sweep() {
+    const int n = 1000000;
+    const std::vector<DataType> shapes = {
+        DataType::RANDOM, DataType::ALMOST_SORTED, DataType::MANY_DUP,
+        DataType::PIPE_ORGAN, DataType::SORTED
+    };
+    const std::vector<int> ks = {1, n / 1000, n / 100, n / 2};
+    const std::vector<int> positions = {0, n / 4, n / 2, 3 * n / 4, n - 1};
+    std::mt19937 rng(9753);
+    const int runs = 2;
+    const int warmup = 1;
+
+    printf("[partial_sort k 扫描] N=%d —— k = 1 / 0.1%% / 1%% / 50%%\n", n);
+    printf("%-22s %10s %11s %11s %9s\n", "TestCase", "k", "ACES", "std", "vs std");
+    printf("-----------------------------------------------------------------\n");
+
+    for (DataType type : shapes) {
+        auto data = generate_data(type, n, rng);
+        std::vector<int> reference = data;
+        std::sort(reference.begin(), reference.end());
+
+        for (int k : ks) {
+            auto check_partial = [k, &reference](std::vector<int>& v) {
+                return CheckPartialSorted(v, k, reference);
+            };
+            auto f_aces = [k](std::vector<int>& v) { aces::partial_sort(v.begin(), v.begin() + k, v.end()); };
+            auto f_std  = [k](std::vector<int>& v) { std::partial_sort(v.begin(), v.begin() + k, v.end()); };
+
+            verify(data, f_aces, check_partial, "ACES partial_sort");
+            verify(data, f_std,  check_partial, "std::partial_sort");
+
+            double t_aces = measure_us(data, f_aces, runs, warmup);
+            double t_std  = measure_us(data, f_std,  runs, warmup);
+            printf("%-22s %10d %11s %11s %8s\n",
+                   get_type_name(type), k,
+                   us_text(t_aces).c_str(), us_text(t_std).c_str(),
+                   ratio_text(t_std, t_aces).c_str());
+        }
+    }
+    printf("\n");
+
+    printf("[nth_element 位置扫描] N=%d —— 0 / n/4 / n/2 / 3n/4 / n-1\n", n);
+    printf("%-22s %10s %11s %11s %9s\n", "TestCase", "nth", "ACES", "std", "vs std");
+    printf("-----------------------------------------------------------------\n");
+
+    for (DataType type : shapes) {
+        auto data = generate_data(type, n, rng);
+        std::vector<int> reference = data;
+        std::sort(reference.begin(), reference.end());
+
+        for (int pos : positions) {
+            auto check_nth = [pos, &reference](std::vector<int>& v) {
+                return CheckNthElement(v, pos, reference);
+            };
+            auto f_aces = [pos](std::vector<int>& v) { aces::nth_element(v.begin(), v.begin() + pos, v.end()); };
+            auto f_std  = [pos](std::vector<int>& v) { std::nth_element(v.begin(), v.begin() + pos, v.end()); };
+
+            verify(data, f_aces, check_nth, "ACES nth_element");
+            verify(data, f_std,  check_nth, "std::nth_element");
+
+            double t_aces = measure_us(data, f_aces, runs, warmup);
+            double t_std  = measure_us(data, f_std,  runs, warmup);
+            printf("%-22s %10d %11s %11s %8s\n",
+                   get_type_name(type), pos,
+                   us_text(t_aces).c_str(), us_text(t_std).c_str(),
+                   ratio_text(t_std, t_aces).c_str());
+        }
+    }
+    printf("\n");
+}
+
+// ---------- 分组 6b：内部路线对比（基数 vs 比较） ----------
+// stable_sort 在「整型 + 默认 std::less」下走基数排序，换成等价 lambda 即强制比较路径；
+// ACES sort 本身没有基数路线，两列作为阴性对照（应当基本相等）。
+void bench_route_compare() {
+    const int n = 1000000;
+    const std::vector<DataType> shapes = all_shapes();
+    std::mt19937 rng(1357);
+    const int runs = 2;
+    const int warmup = 1;
+
+    printf("[路线] 默认 std::less vs 等价自定义比较器（stable_sort 基数路径 N=%d）\n", n);
+    printf("%-22s %11s %11s %9s %12s %12s %9s\n",
+           "TestCase", "sort默认", "sort比较", "倍率", "stable默认", "stable比较", "倍率");
+    printf("----------------------------------------------------------------------------------------------\n");
+
+    auto custom_less = [](int a, int b) { return a < b; };
+
+    for (DataType type : shapes) {
+        auto data = generate_data(type, n, rng);
+
+        auto f_sort_radix   = [](std::vector<int>& v) { aces::sort(v.begin(), v.end()); };
+        auto f_sort_compare = [custom_less](std::vector<int>& v) { aces::sort(v.begin(), v.end(), custom_less); };
+        auto f_stable_radix   = [](std::vector<int>& v) { aces::stable_sort(v.begin(), v.end()); };
+        auto f_stable_compare = [custom_less](std::vector<int>& v) { aces::stable_sort(v.begin(), v.end(), custom_less); };
+
+        verify(data, f_sort_radix,      CheckSorted, "ACES sort（基数）");
+        verify(data, f_sort_compare,    CheckSorted, "ACES sort（比较路径）");
+        verify(data, f_stable_radix,    CheckSorted, "ACES stable_sort（基数）");
+        verify(data, f_stable_compare,  CheckSorted, "ACES stable_sort（比较路径）");
+
+        double t1 = measure_us(data, f_sort_radix,      runs, warmup);
+        double t2 = measure_us(data, f_sort_compare,    runs, warmup);
+        double t3 = measure_us(data, f_stable_radix,    runs, warmup);
+        double t4 = measure_us(data, f_stable_compare,  runs, warmup);
+
+        printf("%-22s %11s %11s %8s %12s %12s %8s\n",
+               get_type_name(type),
+               us_text(t1).c_str(), us_text(t2).c_str(), ratio_text(t2, t1).c_str(),
+               us_text(t3).c_str(), us_text(t4).c_str(), ratio_text(t4, t3).c_str());
+    }
+    printf("\n");
+}
+
+// ---------- 分组 2e：并行线程伸缩 ----------
+// 线程数 1/2/4/8 下同一份数据的耗时，1 线程即串行回落的基准点。
+void bench_thread_scaling() {
+    const int n = 1000000;
+    const std::vector<DataType> shapes = all_shapes();
+    const std::vector<std::size_t> thread_counts = {1, 2, 4, 8};
+    std::mt19937 rng(8642);
+    const int runs = 2;
+    const int warmup = 1;
+
+    printf("[线程伸缩] N=%d —— parallel_sort 在 1/2/4/8 线程下\n", n);
+    printf("%-22s %11s %11s %11s %11s %12s\n",
+           "TestCase", "1线程", "2线程", "4线程", "8线程", "8/1");
+    printf("----------------------------------------------------------------------------\n");
+
+    for (DataType type : shapes) {
+        auto data = generate_data(type, n, rng);
+        std::vector<int> expect = data;
+        std::sort(expect.begin(), expect.end());
+
+        double t1 = 0.0;
+        double t8 = 0.0;
+        std::string cells[4];
+        for (size_t i = 0; i < thread_counts.size(); ++i) {
+            std::size_t th = thread_counts[i];
+            auto f = [th](std::vector<int>& v) {
+                aces::parallel_sort(v.begin(), v.end(), std::less<>{}, th);
+            };
+            std::vector<int> check = data;
+            f(check);
+            if (check != expect) printf("  !! parallel_sort 结果错误（线程=%zu）\n", th);
+            double t = measure_us(data, f, runs, warmup);
+            if (th == 1) t1 = t;
+            if (th == 8) t8 = t;
+            cells[i] = us_text(t);
+        }
+        printf("%-22s %11s %11s %11s %11s %12s\n",
+               get_type_name(type), cells[0].c_str(), cells[1].c_str(),
+               cells[2].c_str(), cells[3].c_str(), ratio_text(t1, t8).c_str());
+    }
+    printf("\n");
+
+    printf("[线程伸缩] N=%d —— parallel_stable_sort 在 1/2/4/8 线程下\n", n);
+    printf("%-22s %11s %11s %11s %11s %12s\n",
+           "TestCase", "1线程", "2线程", "4线程", "8线程", "8/1");
+    printf("----------------------------------------------------------------------------\n");
+
+    for (DataType type : shapes) {
+        auto data = generate_data(type, n, rng);
+        std::vector<int> expect = data;
+        std::sort(expect.begin(), expect.end());
+
+        double t1 = 0.0;
+        double t8 = 0.0;
+        std::string cells[4];
+        for (size_t i = 0; i < thread_counts.size(); ++i) {
+            std::size_t th = thread_counts[i];
+            auto f = [th](std::vector<int>& v) {
+                aces::parallel_stable_sort(v.begin(), v.end(), std::less<>{}, th);
+            };
+            std::vector<int> check = data;
+            f(check);
+            if (check != expect) printf("  !! parallel_stable_sort 结果错误（线程=%zu）\n", th);
+            double t = measure_us(data, f, runs, warmup);
+            if (th == 1) t1 = t;
+            if (th == 8) t8 = t;
+            cells[i] = us_text(t);
+        }
+        printf("%-22s %11s %11s %11s %11s %12s\n",
+               get_type_name(type), cells[0].c_str(), cells[1].c_str(),
+               cells[2].c_str(), cells[3].c_str(), ratio_text(t1, t8).c_str());
+    }
     printf("\n");
 }
 
@@ -788,8 +1117,14 @@ int main(int argc, char** argv) {
         printf("\n");
     }
 
-    // 两个附加分组与规模无关各跑一次：值类型/比较器覆盖、对抗性输入
+    // 附加分组与规模无关各跑一次：值类型/比较器、并行类型矩阵、缓冲预算、
+    // partial/nth 参数扫描、内部路线对比、线程伸缩、对抗性输入
     bench_types(100000);
+    bench_parallel_types(300000);
+    bench_inplace_buffers();
+    bench_selection_sweep();
+    bench_route_compare();
+    bench_thread_scaling();
     bench_antiqsort();
 
     wait_before_exit();

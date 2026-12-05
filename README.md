@@ -14,7 +14,7 @@ Header-only C++ 排序库，面向**近有序 / 结构化**数据优化，在全
   1.24.0 起 pipe organ 类长 run 数据改走自然 run 列表并行归并；整型无结构数据走并行基数排序
 - 另提供 `partial_sort` / `nth_element`
 
-当前版本 **1.24.1**，变更见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本 **1.24.2**，变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
@@ -606,20 +606,27 @@ g++ benchmark/adversarial.cpp -I. -o adv -std=c++17 -O2 && ./adv
 `-fopenmp -DACES_HAVE_GNU_PARALLEL` 让基准用 GNU parallel mode 作并行对照；
 不加时退回 `reference_sorts.h` 的分块并行归并。
 
-`benchmark/benchmark.cpp` 输出七组，覆盖全部排序接口：
+`benchmark/benchmark.cpp` 的主表分组都跑满 11 种数据形态（随机 / 有序 / 近有序 / 高度有序 /
+逆序 / 两种重复值 / 锯齿 / pipe organ / 两种扰动 pipe organ），参数扫描分组取 5 种代表性形态，
+所有分组都带计时之外的正确性校验：
 
 | 分组 | 对比对象 | 说明 |
 |------|----------|------|
 | `[sort]` | `std::sort` / pdqsort / timsort | 四种不稳定全排序算法横向对比 |
 | `[stable_sort]` | `std::stable_sort` / timsort | 稳定全排序，timsort 作为同类型对照 |
 | `[stable_sort_inplace]` | `std::stable_sort` | 默认 64 KB 小缓冲的原地稳定排序 |
+| `[stable_sort_inplace 缓冲预算]` | `std::stable_sort` | 0 字节（纯旋转）/ 4 KB / 64 KB / 整个数组 |
 | `[parallel_sort]` | GNU parallel sort（无则分块并行归并） | 多线程不稳定排序，并行对并行 |
 | `[parallel_stable_sort]` | GNU parallel stable_sort（同上） | 多线程稳定排序，并行对并行 |
+| `[parallel 类型与比较器]` | 串行参照 | 并行接口的 7 种类型/比较器 × 11 形态矩阵 |
+| `[线程伸缩]` | 1 线程基准 | 1/2/4/8 线程耗时与 8/1 加速比 |
 | `[partial_sort]` | `std::partial_sort` | 取前 k 小（k = n/1000） |
+| `[partial_sort k 扫描]` | `std::partial_sort` | k = 1 / 0.1% / 1% / 50% |
 | `[nth_element]` | `std::nth_element` | 定位中位数 |
-
-另有两个与规模无关的分组：`[类型与比较器]`（7 种类型/比较器 × 5 种形态）与
-`[antiqsort]`（对抗性比较序列）。
+| `[nth_element 位置扫描]` | `std::nth_element` | 位置 = 0 / n/4 / n/2 / 3n/4 / n-1 |
+| `[路线]` | 等价自定义比较器 | `stable_sort` 的基数 vs 比较路径；`sort` 作阴性对照 |
+| `[类型与比较器]` | `std::sort` / `std::stable_sort` | 7 种类型/比较器 × 11 形态 |
+| `[antiqsort]` | naive_qsort / `std::sort` | 对抗性比较序列（McIlroy 对手） |
 
 计时特性：
 
