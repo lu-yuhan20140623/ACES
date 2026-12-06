@@ -52,7 +52,10 @@ jobs:
       - name: Test
         # ASan 默认在检测到泄漏时以非 0 退出；本库的 thread_local 缓冲是有意保留的，
         # 因此在测试进程退出时不启用泄漏检测（内存越界/未定义行为仍然全程检测）。
+        # 测试文件有意用 malloc/free 实现全局 new/delete 以计数注入，ASan 会把
+        # operator new 与 free 的配对报成 alloc-dealloc-mismatch，这是该测试手法的
+        # 已知误报，关闭这一项即可；越界、UAF、UB 等检测仍然开启。
         run: ctest --test-dir build --output-on-failure
         env:
-          ASAN_OPTIONS: detect_leaks=0
+          ASAN_OPTIONS: detect_leaks=0:alloc_dealloc_mismatch=0
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
