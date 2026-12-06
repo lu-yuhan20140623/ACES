@@ -10,6 +10,9 @@
 
 #include "../aces.h"
 #include "../benchmark/antiqsort.h"
+#if defined(ACES_TEST_C_API)
+#include "../dll/aces_dll.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -198,6 +201,22 @@ void test_edges() {
     std::vector<int> dup{3, 1, 3, 1, 2, 2, 3, 1};
     aces::sort(dup.begin(), dup.end());
     check(sorted(dup), "重复值");
+
+    // 代理迭代器：*it 是右值代理，入口必须回落 std 实现而不是编译失败
+    {
+        std::vector<bool> v{true, false, true, false, true, false, true, false};
+        aces::sort(v.begin(), v.end());
+        check(!v[0] && v[7], "vector<bool>：sort 回落 std 后结果正确");
+        std::vector<bool> w = v;
+        aces::stable_sort(w.begin(), w.end());
+        check(w == v, "vector<bool>：stable_sort 结果正确");
+        aces::stable_sort_inplace(w.begin(), w.end());
+        check(w == v, "vector<bool>：stable_sort_inplace 结果正确");
+        aces::parallel_sort(w.begin(), w.end());
+        check(w == v, "vector<bool>：parallel_sort 结果正确");
+        aces::nth_element(w.begin(), w.begin() + 3, w.end());
+        check(!w[3], "vector<bool>：nth_element 结果正确");
+    }
 
     // 插入排序阈值（24）附近与并行门槛以下的小规模：五个全排序接口逐一核对
     for (int n : {0, 1, 2, 3, 8, 16, 23, 24, 25, 40}) {
@@ -1476,7 +1495,15 @@ void test_ranges_and_pmr() {
         check(got2 == expect, "pmr：mr 为空指针时回落 std::stable_sort 且结果正确");
     }
 
-#if __cplusplus >= 202002L
+#if ACES_CPLUSPLUS >= 202002L
+    // 恒等投影必须直通迭代器重载，否则整型 stable_sort 会丢失 LSD 基数路径
+    check(aces::detail::ranges_pass_through_v<
+              std::vector<int>&, std::less<>, std::identity>,
+          "ranges：identity + less<> 直通迭代器重载（保留基数路径）");
+    check(!aces::detail::ranges_pass_through_v<
+              std::vector<int>&, decltype(key_cmp), decltype(&Record::key)>,
+          "ranges：真实投影仍走 projected_compare");
+
     // ranges + 投影：直接按成员排，不必在比较器里写字段
     {
         std::vector<int> a(2000);
@@ -1528,8 +1555,54 @@ void test_ranges_and_pmr() {
     }
 #endif
 
-    std::cout << "  (ranges 重载" << (__cplusplus >= 202002L ? "已启用)\n" : "未启用：需要 C++20)\n");
+    std::cout << "  (ranges 重载" << (ACES_CPLUSPLUS >= 202002L ? "已启用)\n" : "未启用：需要 C++20)\n");
 }
+
+#if defined(ACES_TEST_C_API)
+int cmp_i32_asc(const int32_t* a, const int32_t* b) { return *a < *b; }
+int cmp_i32_desc(const int32_t* a, const int32_t* b) { return *a > *b; }
+int cmp_i32_throw(const int32_t*, const int32_t*) { throw std::runtime_error("C++ exception"); }
+int cmp_f64_asc(const double* a, const double* b) { return *a < *b; }
+
+void test_c_api() {
+    std::cout << "C API（静态链接）\n";
+    check(std::string(aces_version()) == aces::version(), "C API：version()");
+
+    int32_t a[] = {5, 3, 9, 1, 3, 7};
+    const int32_t expect[] = {1, 3, 3, 5, 7, 9};
+    aces_sort_i32(a, 6, nullptr);
+    check(std::equal(a, a + 6, expect), "C API：sort 默认升序");
+
+    int32_t b[] = {1, 2, 3, 4};
+    aces_stable_sort_inplace_i32(b, 4, cmp_i32_desc, 0);
+    check(b[0] == 4 && b[1] == 3 && b[2] == 2 && b[3] == 1,
+          "C API：stable_sort_inplace 自定义比较器 + 零缓冲");
+
+    int32_t c[] = {9, 1, 5, 3, 7};
+    aces_partial_sort_i32(c, 3, 5, nullptr);
+    check(c[0] == 1 && c[1] == 3 && c[2] == 5, "C API：partial_sort 前 k 小");
+
+    int32_t d[] = {9, 1, 5, 3, 7};
+    aces_nth_element_i32(d, 2, 5, cmp_i32_asc);
+    check(d[2] == 5, "C API：nth_element 自定义比较器");
+
+    double e[] = {2.5, -1.0, 3.0};
+    aces_stable_sort_f64(e, 3, cmp_f64_asc);
+    check(e[0] == -1.0 && e[1] == 2.5 && e[2] == 3.0, "C API：浮点类型排序");
+
+    int32_t guard[] = {3, 1, 2};
+    const int32_t before[] = {3, 1, 2};
+    aces_sort_i32(nullptr, 3, nullptr);
+    aces_sort_i32(guard, 1, nullptr);
+    aces_partial_sort_i32(guard, 10, 3, nullptr);
+    aces_nth_element_i32(guard, 3, 3, nullptr);
+    check(std::equal(guard, guard + 3, before), "C API：非法参数不改变数组");
+
+    int32_t thrown[] = {4, 2, 1};
+    aces_sort_i32(thrown, 3, cmp_i32_throw);   // 异常不得跨越 C ABI 边界
+    check(true, "C API：比较器异常被 C ABI 边界捕获");
+}
+#endif
 
 } // namespace
 
@@ -1553,6 +1626,9 @@ int main() {
     test_robustness();
     test_parallel();
     test_ranges_and_pmr();
+#if defined(ACES_TEST_C_API)
+    test_c_api();
+#endif
 
     std::cout << "\n共 " << g_checks << " 项检查，失败 " << g_failed << " 项\n";
     if (g_failed == 0) {

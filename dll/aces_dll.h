@@ -8,8 +8,13 @@
  *   - 数据区间统一为半开区间 [data, data + n)，data 必须是连续内存
  *   - cmp 为可空比较器：返回非 0 表示 a < b；传 NULL 等价于升序（std::less）
  *   - n / k / nth 用 size_t；超过 INT_MAX 的区间由库内部回落到标准库实现
+ *   - 非法参数（data == NULL、n < 2、k == 0 或 k > n、nth >= n）安全返回，
+ *     数组保持不变；本 API 不返回错误码
+ *   - C ABI 边界捕获所有 C++ 异常：即使比较器是 C++ 回调并抛出异常，也不会
+ *     跨 extern "C" 传播（数组内容可能为部分排序状态）
  *   - 线程安全：可多线程并发调用，缓冲按线程独立缓存
  *   - 每线程的临时缓冲可用 aces_release_buffer_<类型>() 主动回收
+ *   - 定义 ACES_DLL_STATIC 后不添加 dllimport/dllexport 修饰，便于静态链接测试
  *
  * 链接方式（Windows）：
  *   GCC/MinGW : 在链接命令里加 -laces（使用 libaces.dll.a），运行时需要 aces.dll
@@ -22,7 +27,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#if defined(_WIN32)
+#if defined(ACES_DLL_STATIC)
+#  define ACES_DLL_API
+#elif defined(_WIN32)
 #  ifdef ACES_DLL_EXPORTS
 #    define ACES_DLL_API __declspec(dllexport)
 #  else

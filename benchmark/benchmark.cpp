@@ -15,6 +15,7 @@
 #include <random>
 #include <cmath>
 #include <functional>
+#include <memory>
 #include <new>
 #include <string>
 #include <thread>
@@ -28,10 +29,13 @@
 
 #if defined(_MSC_VER)
     #include <intrin.h>
-    #pragma intrinsic(__noop)
+    // __noop 会完全丢弃实参，不足以阻止编译器消除排序。把被排序数据的地址
+    // 写到全局 volatile 指针，再用读写屏障固定顺序，效果与 GCC 的 memory clobber 相当。
+    namespace { volatile const void* g_dno_sink = nullptr; }
     template <class T>
     __forceinline void DoNotOptimize(T&& val) {
-        __noop(val);
+        g_dno_sink = static_cast<const void*>(std::addressof(val));
+        _ReadWriteBarrier();
     }
 #else
     // 输入约束（"r,m"）而非读写约束（"+r,m"）：后者在部分 GCC 版本上对指针类型
@@ -144,6 +148,24 @@ bool CheckSorted(std::vector<int>& arr) {
     return true;
 }
 
+// 只查有序性会让「把元素改小再排序」这类错误蒙混过关。验证时额外与预排序的
+// 参考数组逐位比对，开销在计时区间之外，不影响测量结果。
+struct CheckSortedPermutation {
+    std::vector<int> expected;
+    explicit CheckSortedPermutation(const std::vector<int>& original)
+        : expected(original) {
+        std::sort(expected.begin(), expected.end());
+    }
+    bool operator()(const std::vector<int>& arr) const {
+        return std::is_sorted(arr.begin(), arr.end())
+            && std::equal(arr.begin(), arr.end(), expected.begin());
+    }
+};
+
+inline CheckSortedPermutation make_sorted_check(const std::vector<int>& original) {
+    return CheckSortedPermutation(original);
+}
+
 // partial_sort：前 k 个必须与全排序后的前 k 个完全一致
 bool CheckPartialSorted(std::vector<int>& arr, int k, const std::vector<int>& reference) {
     for (int i = 0; i < k; ++i) {
@@ -169,24 +191,30 @@ bool CheckNthElement(std::vector<int>& arr, int nth, const std::vector<int>& ref
 // ---------- 计时 ----------
 // 单次操作耗时下限目标：低于该值时把计时单元拉长为「多份互不相干的拷贝」，
 // 避免短操作落进时钟分辨率里被读成 0（小规模常见）。
-// 虚拟化环境里 steady_clock 的底层计数器可能不同步：偶发读到 0（时钟没前进）
-// 或明显偏小的假值。因此每个批次采 runs 个样本，先丢弃非正值，再丢弃低于
-// 中位数 1/4 的离群值，最后取剩余样本的最小值。
+// 虚拟化环境里 steady_clock 的底层计数器可能读到 0 或非有限值，先剔除这类样本。
+// 统计量取中位数：既能抵抗偶发长尾，又不会像「丢弃低于中位数 1/4 的样本再取最小」
+// 那样系统性低估耗时。
 constexpr double MIN_MEASURE_US = 2000.0;
-constexpr size_t COPY_BUDGET    = 64u << 20;   // 多份拷贝的总内存上限（64MB）
+// 多份拷贝的总内存上限。64 MB 会让小数组的计时单元远超 LLC，引入缓存效应；
+// 16 MB 仍能撑长短操作，又更接近常规工作集。
+constexpr size_t COPY_BUDGET    = 16u << 20;
 constexpr size_t MAX_COPIES     = 1u << 14;    // 计时单元最多包含的拷贝份数
 
-// 采样结果的稳健最小值；所有样本都不可信时返回 0
-inline double robust_min(std::vector<double>& samples) {
+// 采样结果的中位数；所有样本都不可信时返回 0
+inline double robust_median(std::vector<double>& samples) {
     std::vector<double> valid;
     valid.reserve(samples.size());
-    for (double v : samples) if (v > 0.0) valid.push_back(v);
+    for (double v : samples) {
+        if (v > 0.0 && std::isfinite(v)) valid.push_back(v);
+    }
     if (valid.empty()) return 0.0;
-    std::sort(valid.begin(), valid.end());
-    const double median = valid[valid.size() / 2];
-    size_t i = 0;
-    while (i + 1 < valid.size() && valid[i] * 4.0 < median) ++i;
-    return valid[i];
+    const std::size_t mid = valid.size() / 2;
+    std::nth_element(valid.begin(), valid.begin() + mid, valid.end());
+    if (valid.size() % 2 == 0) {
+        const double hi = *std::max_element(valid.begin(), valid.begin() + mid);
+        return (hi + valid[mid]) * 0.5;
+    }
+    return valid[mid];
 }
 
 // 返回微秒。拷贝发生在计时区间之外，仅测量算法本身。
@@ -229,7 +257,7 @@ double measure_us(const std::vector<T>& original, BenchFunc func, int runs, int 
                 std::chrono::duration<double, std::micro>(end - start).count() / (double)copies);
         }
 
-        const double per_copy = robust_min(samples);
+        const double per_copy = robust_median(samples);
         if (per_copy <= 0.0) {
             // 时钟完全没前进：靠更多拷贝把计时单元撑长；到上限只能放弃
             if (copies >= max_copies) return 0.0;
@@ -283,7 +311,7 @@ void verify_typed(const std::vector<T>& original, Func func, Check check, const 
 // ---------- 任意值类型的计时（用于「类型与比较器」分组） ----------
 // 与 measure_us 同一套方法，只是单份拷贝更贵（可能是 std::string），
 // 因此用更小的总内存预算反推允许的最大份数。
-constexpr size_t TYPED_COPY_BUDGET_BYTES = size_t(32) << 20;
+constexpr size_t TYPED_COPY_BUDGET_BYTES = size_t(8) << 20;
 
 template <typename T, typename BenchFunc>
 double measure_typed_us(const std::vector<T>& original, BenchFunc func, int runs, int warmup) {
@@ -496,7 +524,7 @@ void bench_types(int n) {
     const int warmup = 2;
 
     printf("[类型与比较器] N=%d —— 不同值类型 / 比较器下 ACES 与标准库对比\n", n);
-    printf("单位：微秒(us)｜取 %d 次运行的最快值｜排序结果在计时之外校验\n", runs);
+    printf("单位：微秒(us)｜取 %d 次运行的中位数｜排序结果在计时之外校验\n", runs);
     printf("%-24s %-20s %11s %11s %11s %11s\n",
            "类型 / 比较器", "场景", "sort(ACES)", "sort(std)", "stable(ACES)", "stable(std)");
     printf("--------------------------------------------------------------------------------------\n");
@@ -847,14 +875,14 @@ void bench_inplace_buffers() {
         auto data = generate_data(type, n, rng);
 
         auto f_std = [](std::vector<int>& v) { std::stable_sort(v.begin(), v.end()); };
-        verify(data, f_std, CheckSorted, "std::stable_sort");
+        verify(data, f_std, make_sorted_check(data), "std::stable_sort");
         double t_std = measure_us(data, f_std, runs, warmup);
 
         for (std::size_t bytes : budgets) {
             auto f = [bytes](std::vector<int>& v) {
                 aces::stable_sort_inplace(v.begin(), v.end(), bytes);
             };
-            verify(data, f, CheckSorted, "ACES stable_sort_inplace");
+            verify(data, f, make_sorted_check(data), "ACES stable_sort_inplace");
             double t = measure_us(data, f, runs, warmup);
             printf("%-22s %12s %11s %11s %8s\n",
                    get_type_name(type), bytes_text(bytes).c_str(),
@@ -964,10 +992,10 @@ void bench_route_compare() {
         auto f_stable_radix   = [](std::vector<int>& v) { aces::stable_sort(v.begin(), v.end()); };
         auto f_stable_compare = [custom_less](std::vector<int>& v) { aces::stable_sort(v.begin(), v.end(), custom_less); };
 
-        verify(data, f_sort_radix,      CheckSorted, "ACES sort（基数）");
-        verify(data, f_sort_compare,    CheckSorted, "ACES sort（比较路径）");
-        verify(data, f_stable_radix,    CheckSorted, "ACES stable_sort（基数）");
-        verify(data, f_stable_compare,  CheckSorted, "ACES stable_sort（比较路径）");
+        verify(data, f_sort_radix,      make_sorted_check(data), "ACES sort（基数）");
+        verify(data, f_sort_compare,    make_sorted_check(data), "ACES sort（比较路径）");
+        verify(data, f_stable_radix,    make_sorted_check(data), "ACES stable_sort（基数）");
+        verify(data, f_stable_compare,  make_sorted_check(data), "ACES stable_sort（比较路径）");
 
         double t1 = measure_us(data, f_sort_radix,      runs, warmup);
         double t2 = measure_us(data, f_sort_compare,    runs, warmup);
@@ -1168,7 +1196,7 @@ int main(int argc, char** argv) {
         int nth = n / 2;
 
         printf("----- N=%d -----\n", n);
-        printf("单位：微秒(us)｜取 %d 次运行的最快值｜数据拷贝不计入计时\n\n", runs);
+        printf("单位：微秒(us)｜取 %d 次运行的中位数｜数据拷贝不计入计时\n\n", runs);
 
         // ==================== 1. sort：四种不稳定算法横向对比 ====================
         printf("[sort] 不稳定全排序 —— ACES / std::sort / pdqsort / timsort\n");
@@ -1184,10 +1212,10 @@ int main(int argc, char** argv) {
             auto f_pdq  = [](std::vector<int>& v) { pdqsort_ref::sort(v.begin(), v.end(), std::less<int>{}); };
             auto f_tim  = [](std::vector<int>& v) { timsort_ref::sort(v.begin(), v.end(), std::less<int>{}); };
 
-            verify(data, f_aces, CheckSorted, "ACES sort");
-            verify(data, f_std,  CheckSorted, "std::sort");
-            verify(data, f_pdq,  CheckSorted, "pdqsort");
-            verify(data, f_tim,  CheckSorted, "timsort");
+            verify(data, f_aces, make_sorted_check(data), "ACES sort");
+            verify(data, f_std,  make_sorted_check(data), "std::sort");
+            verify(data, f_pdq,  make_sorted_check(data), "pdqsort");
+            verify(data, f_tim,  make_sorted_check(data), "timsort");
 
             double t_aces = measure_us(data, f_aces, runs, warmup);
             double t_std  = measure_us(data, f_std,  runs, warmup);
@@ -1216,9 +1244,9 @@ int main(int argc, char** argv) {
             auto f_std  = [](std::vector<int>& v) { std::stable_sort(v.begin(), v.end()); };
             auto f_tim  = [](std::vector<int>& v) { timsort_ref::sort(v.begin(), v.end(), std::less<int>{}); };
 
-            verify(data, f_aces, CheckSorted, "ACES stable_sort");
-            verify(data, f_std,  CheckSorted, "std::stable_sort");
-            verify(data, f_tim,  CheckSorted, "timsort");
+            verify(data, f_aces, make_sorted_check(data), "ACES stable_sort");
+            verify(data, f_std,  make_sorted_check(data), "std::stable_sort");
+            verify(data, f_tim,  make_sorted_check(data), "timsort");
 
             double t_aces = measure_us(data, f_aces, runs, warmup);
             double t_std  = measure_us(data, f_std,  runs, warmup);
@@ -1249,8 +1277,8 @@ int main(int argc, char** argv) {
                 auto f_ip  = [](std::vector<int>& v) { aces::stable_sort_inplace(v.begin(), v.end()); };
                 auto f_std = [](std::vector<int>& v) { std::stable_sort(v.begin(), v.end()); };
 
-                verify(data, f_ip,  CheckSorted, "ACES stable_sort_inplace");
-                verify(data, f_std, CheckSorted, "std::stable_sort");
+                verify(data, f_ip,  make_sorted_check(data), "ACES stable_sort_inplace");
+                verify(data, f_std, make_sorted_check(data), "std::stable_sort");
 
                 double t_ip  = measure_us(data, f_ip,  ip_runs, ip_warmup);
                 double t_std = measure_us(data, f_std, runs, warmup);
@@ -1309,9 +1337,9 @@ int main(int argc, char** argv) {
                 };
                 auto f_ser = [](std::vector<int>& v) { aces::sort(v.begin(), v.end()); };
 
-                verify(data, f_par, CheckSorted, "ACES parallel_sort");
-                verify(data, ref_sort, CheckSorted, "参考 parallel sort");
-                verify(data, f_ser, CheckSorted, "ACES sort");
+                verify(data, f_par, make_sorted_check(data), "ACES parallel_sort");
+                verify(data, ref_sort, make_sorted_check(data), "参考 parallel sort");
+                verify(data, f_ser, make_sorted_check(data), "ACES sort");
 
                 double t_par = measure_us(data, f_par, runs, warmup);
                 double t_ref = measure_us(data, ref_sort, runs, warmup);
@@ -1338,9 +1366,9 @@ int main(int argc, char** argv) {
                 };
                 auto f_ser = [](std::vector<int>& v) { aces::stable_sort(v.begin(), v.end()); };
 
-                verify(data, f_par, CheckSorted, "ACES parallel_stable_sort");
-                verify(data, ref_stable_sort, CheckSorted, "参考 parallel stable sort");
-                verify(data, f_ser, CheckSorted, "ACES stable_sort");
+                verify(data, f_par, make_sorted_check(data), "ACES parallel_stable_sort");
+                verify(data, ref_stable_sort, make_sorted_check(data), "参考 parallel stable sort");
+                verify(data, f_ser, make_sorted_check(data), "ACES stable_sort");
 
                 double t_par = measure_us(data, f_par, runs, warmup);
                 double t_ref = measure_us(data, ref_stable_sort, runs, warmup);

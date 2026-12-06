@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.14)
 
 project(ACES
-        VERSION 1.24.5
+        VERSION 1.24.6
         DESCRIPTION "Almost-sorted Optimization Sorting Library (header-only)"
         LANGUAGES CXX)
 
@@ -69,6 +69,13 @@ if(ACES_BUILD_TESTS)
     target_link_libraries(aces_tests PRIVATE ACES::aces)
     target_compile_options(aces_tests PRIVATE ${ACES_DEV_WARNINGS})
     add_test(NAME aces_tests COMMAND aces_tests)
+
+    # C API 同样纳入测试：静态链接 dll/aces_dll.cpp，不需要真正构建/加载动态库
+    add_executable(aces_c_api_tests tests/test_aces.cpp dll/aces_dll.cpp)
+    target_compile_definitions(aces_c_api_tests PRIVATE ACES_TEST_C_API ACES_DLL_STATIC)
+    target_link_libraries(aces_c_api_tests PRIVATE ACES::aces)
+    target_compile_options(aces_c_api_tests PRIVATE ${ACES_DEV_WARNINGS})
+    add_test(NAME aces_c_api_tests COMMAND aces_c_api_tests)
 endif()
 
 if(ACES_BUILD_BENCHMARK)

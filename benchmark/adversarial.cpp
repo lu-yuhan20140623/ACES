@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <memory>
 #include <cmath>
 #include <cstdio>
 #include <numeric>
@@ -18,8 +19,12 @@
 
 #if defined(_MSC_VER)
     #include <intrin.h>
+    namespace { volatile const void* g_dno_sink = nullptr; }
     template <class T>
-    __forceinline void DoNotOptimize(T&& v) { __noop(v); }
+    __forceinline void DoNotOptimize(T&& v) {
+        g_dno_sink = static_cast<const void*>(std::addressof(v));
+        _ReadWriteBarrier();
+    }
 #else
     template <class T>
     inline void DoNotOptimize(T const& v) { asm volatile("" : : "r,m"(v) : "memory"); }
@@ -37,6 +42,14 @@ using Clock = std::chrono::steady_clock;
 constexpr double MIN_MEASURE_US = 2000.0;
 constexpr size_t MAX_COPIES = 16;
 
+// 3 个样本取中位数：既能压掉偶发长尾，也不像取最小值那样系统性偏低。
+inline double median3(double a, double b, double c) {
+    if (a > b) std::swap(a, b);
+    if (b > c) std::swap(b, c);
+    if (a > b) std::swap(a, b);
+    return b;
+}
+
 template <typename F>
 double measure(const std::vector<int>& original, F func) {
     {
@@ -44,31 +57,38 @@ double measure(const std::vector<int>& original, F func) {
         for (int i = 0; i < 2; ++i) { a = original; func(a); }
     }
 
-    double single = 1e18;
-    for (int i = 0; i < 3; ++i) {
+    double samples[3] = {0.0, 0.0, 0.0};
+    for (double& s : samples) {
         std::vector<int> a = original;
         auto t0 = Clock::now();
         func(a);
         DoNotOptimize(a.data());
         auto t1 = Clock::now();
-        single = std::min(single, std::chrono::duration<double, std::micro>(t1 - t0).count());
+        s = std::chrono::duration<double, std::micro>(t1 - t0).count();
     }
+    const double single = median3(samples[0], samples[1], samples[2]);
     if (single >= MIN_MEASURE_US) return single;
 
     size_t copies = (size_t)std::min<double>(MAX_COPIES, std::ceil(MIN_MEASURE_US / std::max(single, 1e-9)));
     if (copies < 2) copies = 2;
-    double best = 1e18;
-    for (int i = 0; i < 3; ++i) {
+    for (double& s : samples) {
         std::vector<std::vector<int>> pool(copies, original);
         auto t0 = Clock::now();
         for (auto& v : pool) { func(v); DoNotOptimize(v.data()); }
         auto t1 = Clock::now();
-        best = std::min(best, std::chrono::duration<double, std::micro>(t1 - t0).count() / (double)copies);
+        s = std::chrono::duration<double, std::micro>(t1 - t0).count() / (double)copies;
     }
-    return best;
+    return median3(samples[0], samples[1], samples[2]);
 }
 
-bool ok_sorted(const std::vector<int>& v) { return std::is_sorted(v.begin(), v.end()); }
+// 同时校验有序性与元素集合，避免「改小元素后排序」蒙混过关。
+bool ok_sorted(const std::vector<int>& v, const std::vector<int>& original) {
+    if (v.size() != original.size()) return false;
+    std::vector<int> expected = original;
+    std::sort(expected.begin(), expected.end());
+    return std::is_sorted(v.begin(), v.end())
+        && std::equal(v.begin(), v.end(), expected.begin());
+}
 
 // ==================== 数据构造 ====================
 
@@ -180,8 +200,8 @@ void bench_sort_case(const char* name, const char* mech,
     auto f_pdq  = [](std::vector<int>& v) { pdqsort_ref::sort(v.begin(), v.end(), std::less<>{}); };
     auto f_std  = [](std::vector<int>& v) { std::sort(v.begin(), v.end()); };
 
-    { std::vector<int> a = data;    f_aces(a); if (!ok_sorted(a)) std::printf("  !! %s 对抗数据结果错误\n", name); }
-    { std::vector<int> a = control; f_aces(a); if (!ok_sorted(a)) std::printf("  !! %s 对照数据结果错误\n", name); }
+    { std::vector<int> a = data;    f_aces(a); if (!ok_sorted(a, data)) std::printf("  !! %s 对抗数据结果错误\n", name); }
+    { std::vector<int> a = control; f_aces(a); if (!ok_sorted(a, control)) std::printf("  !! %s 对照数据结果错误\n", name); }
 
     double da = measure(data,    f_aces);
     double dp = measure(data,    f_pdq);
@@ -198,8 +218,8 @@ void bench_stable_case(const char* name, const char* mech,
     auto f_tim  = [](std::vector<int>& v) { timsort_ref::sort(v.begin(), v.end(), std::less<>{}); };
     auto f_std  = [](std::vector<int>& v) { std::stable_sort(v.begin(), v.end()); };
 
-    { std::vector<int> a = data;    f_aces(a); if (!ok_sorted(a)) std::printf("  !! %s 对抗数据结果错误\n", name); }
-    { std::vector<int> a = control; f_aces(a); if (!ok_sorted(a)) std::printf("  !! %s 对照数据结果错误\n", name); }
+    { std::vector<int> a = data;    f_aces(a); if (!ok_sorted(a, data)) std::printf("  !! %s 对抗数据结果错误\n", name); }
+    { std::vector<int> a = control; f_aces(a); if (!ok_sorted(a, control)) std::printf("  !! %s 对照数据结果错误\n", name); }
 
     double da = measure(data,    f_aces);
     double dt = measure(data,    f_tim);
@@ -217,7 +237,7 @@ void bench_stable_shape(const char* name, const char* mech, const std::vector<in
     auto f_tim  = [](std::vector<int>& v) { timsort_ref::sort(v.begin(), v.end(), std::less<>{}); };
     auto f_std  = [](std::vector<int>& v) { std::stable_sort(v.begin(), v.end()); };
 
-    { std::vector<int> a = data; f_aces(a); if (!ok_sorted(a)) std::printf("  !! %s 结果错误\n", name); }
+    { std::vector<int> a = data; f_aces(a); if (!ok_sorted(a, data)) std::printf("  !! %s 结果错误\n", name); }
 
     double da = measure(data, f_aces);
     double dt = measure(data, f_tim);
