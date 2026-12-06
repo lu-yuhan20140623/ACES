@@ -17,12 +17,16 @@
 #include <functional>
 #include <memory>
 #include <new>
+#include <numeric>
 #include <string>
 #include <thread>
 #include <type_traits>
 
 // ==================== 平台兼容与防优化宏 ====================
 #ifdef _WIN32
+    #ifndef NOMINMAX
+        #define NOMINMAX
+    #endif
     #include <windows.h>
     #include <conio.h>
 #endif
